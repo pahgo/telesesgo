@@ -61,24 +61,46 @@ class SttConfig(BaseModel):
     diarization: DiarizationConfig = Field(default_factory=DiarizationConfig)
 
 
+class ModelLimits(BaseModel):
+    """Cuotas de un modelo (las del panel https://aistudio.google.com/rate-limit). None = desconocida: se
+    aprende del primer 429 que la indique."""
+    rpm: int | None = None
+    tpm: int | None = None
+    rpd: int | None = None
+
+
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+
+
 class LlmConfig(BaseModel):
     provider: Literal["gemini"] = "gemini"
-    model: str = "gemini-3.5-flash"
-    # Modelos de reserva, en orden: si el principal está saturado (503) o no existe (404), se pasa al
-    # siguiente y se sigue con él el resto de la ejecución. El modelo usado queda en stories.analysis_model.
-    fallback_models: list[str] = Field(default_factory=list)
+    model: str = "gemini-2.5-flash-lite"
+    # Modelos de reserva en orden, también ante cuota diaria agotada (429). El usado queda en analysis_model.
+    fallback_models: list[str] = Field(
+        default_factory=lambda: ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"]
+    )
     overload_retries: int = 2     # 503 seguidos con un modelo antes de pasar al de reserva
     # Profundidad de razonamiento: thinking_level en Gemini 3.x, thinking_budget en Gemini 2.x.
-    effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
-    max_workers: int = 4          # piezas de un mismo episodio analizadas en paralelo
-    max_concurrency: int = 4      # tope global de peticiones simultáneas a la API
+    effort: Effort = "medium"
+    # Razonamiento por etapa (segment, analyze, match, notes); las que no estén usan `effort`.
+    effort_by_stage: dict[str, Effort] = Field(default_factory=dict)
+    # Modelos por etapa, en orden de preferencia; las que no estén usan model + fallback_models.
+    stage_models: dict[str, list[str]] = Field(default_factory=dict)
+    # Cuotas por modelo. El router elige el primer modelo con margen y espera lo justo si no hay ninguno.
+    limits: dict[str, ModelLimits] = Field(default_factory=dict)
+    quota_safety: float = 0.9     # usar como máximo este porcentaje de cada cuota
+    max_quota_wait_s: int = 3600  # espera máxima de una petición a que haya cuota
+    # Caché explícita del contexto común de cada episodio. En el nivel gratuito no existe (cuota 0).
+    context_cache: bool = True
+    max_workers: int = 2          # piezas de un mismo episodio analizadas en paralelo
+    max_concurrency: int = 2      # tope global de peticiones simultáneas a la API (la segmentación pasa delante)
     max_retries: int = 6          # reintentos ante 429 (cuota) y errores 5xx
     timeout_s: int = 300           # sin respuesta en este tiempo = reintento (y, si se repite, reserva)
     # False: solo se analizan en detalle las piezas políticas (las demás quedan segmentadas, sin puntuar).
     analyze_non_political: bool = True
     # Observaciones automáticas por franja (data/notes/<fecha>-mediodia.md / -noche.md) al final de `run`.
     write_notes: bool = True
-    prompt_version: str = "v1"
+    prompt_version: str = "v5"
 
 
 class Config(BaseModel):

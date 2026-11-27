@@ -194,6 +194,7 @@ def run_day(cfg: Config, conn: sqlite3.Connection, day: date, editions: set[str]
         from .llm import Llm, LlmError
         try:
             llm = Llm(cfg.llm)
+            llm.seed_quota(conn)
         except LlmError as exc:
             p.warn(f"{exc}. Se descargará y transcribirá, pero no se analizará.")
 
@@ -225,7 +226,9 @@ def run_day(cfg: Config, conn: sqlite3.Connection, day: date, editions: set[str]
         elif ep["status"] != "discovered":
             p.say(f"{_name(ep)}: ya en estado «{ep['status']}», se continúa desde ahí")
 
-    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="llm") if llm else None
+    # Un hilo por episodio: cuántas peticiones van a la vez y con qué modelo lo deciden la cola con prioridad
+    # (la segmentación pasa delante del análisis) y el router de cuotas de `Llm`.
+    pool = ThreadPoolExecutor(max_workers=max(2, len(ids)), thread_name_prefix="llm") if llm else None
     futures = []
     submitted: set[int] = set()
 
@@ -277,6 +280,8 @@ def run_day(cfg: Config, conn: sqlite3.Connection, day: date, editions: set[str]
 
     p.phase("5/5 Informe")
     write_reports(cfg, conn, [day.isoformat()])
+    if llm and (usage := llm.quota_summary()):
+        p.say(f"Peticiones a Gemini: {usage}")
 
     return _summary(conn, ids, run_started, p, done_status="analyzed" if llm else "transcribed")
 

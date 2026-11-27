@@ -81,6 +81,7 @@ Netscape) y pon su ruta en `download.cookies_file`.
 ./scripts/telesesgo analyze --id 4 --force      # reanalizar un episodio
 ./scripts/telesesgo match --date 2026-11-12
 ./scripts/telesesgo html                        # regenerar los informes HTML (todas las fechas, o --date ...)
+./scripts/telesesgo html --output-dir reports2  # generar una versión alternativa sin tocar data/reports
 ./scripts/telesesgo timings --date 2026-11-10   # cuánto ha tardado cada paso
 ./scripts/telesesgo run 2026-11-16 --rehacer    # volver a analizar (p. ej. tras cambiar prompts o modelo)
 ./scripts/telesesgo voces                       # biblioteca de voces conocidas
@@ -132,18 +133,31 @@ Conviene lanzarlo cada mañana: así se descargan las ediciones antes de que Atr
 
 ## Análisis con LLM
 
-Proveedor: Gemini (Google AI Studio), con la clave en `GEMINI_API_KEY`. Modelo en `llm.model`, con reserva en `llm.fallback_models`: si un modelo da 503 repetidos (saturado) o 404,
-se pasa al siguiente y se sigue con él. `telesesgo llm-check` lista los modelos de tu clave y prueba los configurados. Razonamiento según `llm.effort`
-(`thinking_level` en Gemini 3.x, `thinking_budget` en 2.x). La salida JSON se pide con el esquema de
-`src/telesesgo/schemas.py` y se valida con Pydantic. Los 429 (cuota) y 5xx se reintentan con espera
-exponencial (`llm.max_retries`), y `llm.max_concurrency` limita las peticiones simultáneas.
+Proveedor: Gemini (Google AI Studio), con la clave en `GEMINI_API_KEY`. Modelos en `llm.model` y
+`llm.fallback_models`, en orden de preferencia (también se pueden fijar por etapa con `llm.stage_models`).
+`telesesgo llm-check` lista los modelos de tu clave (Gemini y Gemma) y prueba los configurados. Razonamiento según
+`llm.effort` o `llm.effort_by_stage` (`thinking_level` en Gemini 3.x, `thinking_budget` en 2.x, MINIMAL/HIGH en
+Gemma). La salida JSON se pide con el esquema de `src/telesesgo/schemas.py` y se valida con Pydantic.
+
+**Reparto según la cuota** (`src/telesesgo/quota.py`). En el nivel gratuito cada modelo tiene su propia cuota
+(peticiones por minuto, tokens por minuto y peticiones por día, que se reinician a medianoche del Pacífico, las 9:00
+en Madrid). Antes de cada petición se elige el primer modelo de la lista que tenga margen (`llm.limits`, con
+`llm.quota_safety` de holgura) y, si ninguno lo tiene, se espera exactamente lo que falta. Lo gastado hoy se lee de
+`llm_usage` al arrancar. Los 429 traen el límite y el tiempo de espera: se aprenden y el modelo se aparta hasta
+entonces; los 503 repetidos lo apartan unos minutos (1, 2, 4… hasta 10) y después se vuelve a él; un 404 lo
+descarta en esa ejecución. Las peticiones esperan en una cola con prioridad: la segmentación pasa delante del
+análisis, así que una edición recién transcrita no espera a que terminen las demás. `llm.max_concurrency` limita
+las peticiones simultáneas. Al final de `run` se resume cuántas peticiones fueron a cada modelo.
+Los límites concretos de cada modelo están en el [panel de cuotas de AI Studio](https://aistudio.google.com/rate-limit).
 
 1. **Segmentación**: la transcripción entera, con líneas numeradas `[idx] mm:ss HABLANTE| texto`, se
    divide en piezas (líneas de inicio y fin, titular neutro, sección, formato). Los tiempos se calculan
    en código a partir de las marcas de Whisper, no los inventa el modelo.
-2. **Análisis por pieza** (se omiten sumario, tiempo, deportes y autopromociones). La transcripción
-   completa va como prefijo común y cada pieza añade solo su instrucción, para aprovechar la caché
-   implícita de Gemini; la primera llamada va sola y el resto se lanza en paralelo. Por pieza se obtiene:
+2. **Análisis por pieza** (se omiten sumario, tiempo, deportes y autopromociones). Con `llm.context_cache: true`
+   (requiere facturación: en el nivel gratuito la cuota de caché es 0), las instrucciones, el índice de piezas y la
+   leyenda de hablantes se guardan en una caché explícita de Gemini por episodio durante una hora y se borra al
+   terminar. Sin ella, ese contexto va al principio de cada petición. Cada llamada añade solo la pieza completa,
+   sus líneas vecinas y la instrucción. Por pieza se obtiene:
    * actores (nombre canónico, bloque político, rol, si habla con voz propia, tono hacia él);
    * tono hacia el Gobierno y hacia la oposición, y orientación izquierda-derecha (escala -2..+2 o null,
      con confianza);
@@ -169,10 +183,30 @@ otra versión se reanalizan en el siguiente `analyze`.
 
 ### Coste
 
-`telesesgo status` muestra los tokens por etapa (tabla `llm_usage`, con lecturas de caché). Un
-telediario de 35-50 min son unos 15-25k tokens de transcripción. Si necesitas abaratarlo: baja `effort`
-a `medium` o usa un modelo más ligero en `llm.model`, validando antes la calidad con una muestra codificada
-a mano. Al cambiar de modelo, sube `llm.prompt_version` para no mezclar resultados.
+`telesesgo status` muestra los tokens por etapa (tabla `llm_usage`, con lecturas y escrituras de caché). Un
+telediario de 35-50 min son unos 15-25k tokens de transcripción. El análisis cachea el índice común del
+episodio y reduce cada petición a una pieza y sus líneas vecinas; si la caché no está disponible, envía ese
+índice junto a la pieza. Las citas y la puntuación se limitan a las líneas de la pieza. El pipeline analiza
+cada edición al terminar su transcripción, en paralelo con las demás;
+`llm.max_concurrency` limita las peticiones globales. La cola ordenada por precio y `effort: medium`
+buscan reducir coste y presión de cuota; valida la calidad con una muestra codificada a mano. Al cambiar
+de modelo o prompt, sube `llm.prompt_version` para no mezclar resultados.
+
+Precios de pago estándar consultados el 26/11/2026 en la [página oficial de AI Studio](https://aistudio.google.com/docs/pricing),
+en USD por millón de tokens:
+
+| Modelo | Entrada | Entrada cacheada | Salida |
+|---|---:|---:|---:|
+| Gemini 2.5 Flash-Lite | $0.10 | $0.01 | $0.40 |
+| Gemini 3.1 Flash-Lite | $0.25 | $0.025 | $1.50 |
+| Gemini 3.5 Flash-Lite | $0.30 | $0.03 | $2.50 |
+| Gemini 3.8 Flash | $0.75 | $0.075 | $3.75 |
+
+El precio de 3.8 Flash sube a $1.50/$7.50 de entrada/salida desde el 1/1/2027. El acceso a 2.5 Flash-Lite
+está restringido a proyectos que ya lo hayan usado. La caché explícita requiere el nivel de pago y puede
+tener coste de almacenamiento por hora; se elimina al terminar para limitarlo. La Batch API ofrece hasta
+un 50% de descuento en tokens no cacheados, pero es asíncrona (hasta 24 h) y no está integrada porque
+alteraría cuándo están disponibles los informes.
 
 ## Limitaciones metodológicas
 
@@ -180,6 +214,11 @@ a mano. Al cambiar de modelo, sube `llm.prompt_version` para no mezclar resultad
   valida una muestra con codificación humana (por ejemplo, el alfa de Krippendorff entre el modelo y dos
   codificadores) y fija `prompt_version` durante todo el periodo que compares.
 * Los errores de Whisper en nombres propios se propagan; `stt.initial_prompt` ayuda con los habituales.
+* Las palabras de una fuente —incluidos insultos o expresiones despectivas— no son lenguaje propio
+  del medio por el mero hecho de emitirse. Atribúyelas por la entradilla y el contexto, cita quién
+  las dijo cuando sea identificable, y evalúa por separado la decisión de incluirlas y su
+  contextualización. Una omisión solo puede valorarse comparando la cobertura y la relevancia del
+  mismo hecho.
 * La exposición de cada actor depende de que el modelo asigne bien las líneas. Con diarización activada
   es más fiable.
 * En campaña electoral el reparto de tiempos en los medios públicos está regulado (LOREG). Tenlo en

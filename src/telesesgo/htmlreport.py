@@ -101,6 +101,14 @@ def _num(value, digits=1) -> str:
     return txt.replace(".", ",").replace("-", "−")
 
 
+def _date_label(date: str) -> str:
+    value = datetime.strptime(date, "%Y-%m-%d")
+    weekdays = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
+    months = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+              "septiembre", "octubre", "noviembre", "diciembre")
+    return f"{weekdays[value.weekday()]}, {value.day} de {months[value.month - 1]} de {value.year}"
+
+
 def score_cell(value, title: str = "", digits: int = 1) -> str:
     """Celda con la puntuación como texto y el color de la escala divergente (−2 rojo … +2 azul)."""
     if value is None:
@@ -386,35 +394,74 @@ def _program_details(conn, eps: list[sqlite3.Row], prog_label: dict[int, str]) -
 # --- Página ------------------------------------------------------------------
 
 CSS = """
-:root{color-scheme:light;--page:#f9f9f7;--surface:#fcfcfb;--ink:#0b0b0b;--ink2:#52514e;--muted:#898781;--grid:#e1e0d9;
---n2:#e34948;--n1:#f19d9a;--z:#f0efec;--p1:#86b6ef;--p2:#2a78d6;--on-strong:#ffffff;--on-soft:#0b0b0b;--accent:#2a78d6}
-@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#0d0d0d;--surface:#1a1a19;--ink:#f0efec;--ink2:#c3c2b7;
---muted:#898781;--grid:#2c2c2a;--n2:#e66767;--n1:#843a39;--z:#383835;--p1:#184f95;--p2:#3987e5;--on-strong:#0b0b0b;
---on-soft:#f0efec;--accent:#3987e5}}
-*{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:1180px;margin:0 auto;padding:24px 20px 64px}h1{font-size:26px;margin:0 0 4px}
-h2{font-size:20px;margin:36px 0 10px;padding-top:8px;border-top:1px solid var(--grid)}h3{font-size:16px;margin:22px 0 6px}
-a{color:var(--accent)}.muted{color:var(--muted)}.small{font-size:13px}nav a{margin-right:14px}
-.scroll{overflow-x:auto;background:var(--surface);border:1px solid var(--grid);border-radius:8px}
-table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
-th,td{padding:7px 10px;border-bottom:1px solid var(--grid);text-align:center;vertical-align:top}
-thead th{font-size:13px;color:var(--ink2);font-weight:600;background:var(--surface);position:sticky;top:0}
-tbody th{text-align:left;font-weight:500;color:var(--ink2);white-space:nowrap}td.txt{text-align:left}
-td.quote{font-style:italic;min-width:260px}
-.sc{font-weight:600;min-width:56px;border:2px solid var(--surface);border-radius:6px}
+:root{color-scheme:light;--page:#f4f6fb;--surface:#fff;--surface2:#f8faff;--ink:#17243a;--ink2:#52627a;
+--muted:#718096;--grid:#dce4ef;--accent:#2858a5;--accent-soft:#e9f0ff;--n2:#b83b45;--n1:#f4c7c7;
+--z:#eef1f5;--p1:#c7dcfb;--p2:#2864bd;--on-strong:#fff;--on-soft:#17243a;--shadow:0 8px 26px #23395b0c}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--page:#101722;--surface:#172231;--surface2:#1d2b3d;
+--ink:#edf3fb;--ink2:#c2cede;--muted:#a1aec1;--grid:#304156;--accent:#9abaff;--accent-soft:#243958;
+--n2:#9e3941;--n1:#70464a;--z:#344153;--p1:#355783;--p2:#3971c4;--on-strong:#fff;--on-soft:#fff;--shadow:none}}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:82px}
+body{margin:0;background:var(--page);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:1280px;margin:0 auto;padding:28px 24px 72px}
+h1{font-size:clamp(30px,4vw,44px);line-height:1.12;letter-spacing:-.035em;margin:8px 0}
+h2{font-size:clamp(23px,3vw,30px);line-height:1.2;letter-spacing:-.025em;margin:52px 0 14px}
+h3{font-size:19px;line-height:1.3;margin:30px 0 8px}
+a{color:var(--accent);text-decoration-thickness:1px;text-underline-offset:3px}
+a:hover{color:var(--ink)}.muted{color:var(--muted)}.small{font-size:14px}
+.back{display:inline-flex;align-items:center;gap:8px;font-size:14px;font-weight:650;text-decoration:none}
+.hero{padding:28px clamp(20px,4vw,44px);background:linear-gradient(125deg,var(--surface),var(--accent-soft));
+border:1px solid var(--grid);border-radius:20px;box-shadow:var(--shadow)}
+.eyebrow{font-size:12px;font-weight:750;letter-spacing:.13em;text-transform:uppercase;color:var(--accent);margin:0}
+.lede{font-size:18px;color:var(--ink2);max-width:850px;margin:10px 0 0}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:20px 0}
+.kpi{padding:17px 19px;background:var(--surface);border:1px solid var(--grid);border-radius:14px;box-shadow:var(--shadow)}
+.kpi strong{display:block;font-size:clamp(22px,3vw,30px);line-height:1.1;letter-spacing:-.03em}
+.kpi span{display:block;color:var(--muted);font-size:13px;margin-top:5px}
+nav{position:sticky;top:0;z-index:5;display:flex;gap:8px;overflow-x:auto;padding:12px 0;
+background:color-mix(in srgb,var(--page) 92%,transparent);backdrop-filter:blur(12px)}
+nav a{flex:none;padding:7px 12px;border:1px solid var(--grid);border-radius:999px;background:var(--surface);
+font-size:14px;font-weight:650;text-decoration:none}
+.scroll{overflow:auto;background:var(--surface);border:1px solid var(--grid);border-radius:14px;box-shadow:var(--shadow)}
+table{border-collapse:separate;border-spacing:0;width:100%;font-variant-numeric:tabular-nums}
+th,td{padding:12px 14px;border-bottom:1px solid var(--grid);text-align:center;vertical-align:top}
+thead th{font-size:13px;line-height:1.4;color:var(--ink2);font-weight:750;background:var(--surface2);
+position:sticky;top:0;z-index:1}
+tbody tr:last-child th,tbody tr:last-child td{border-bottom:0}
+tbody th{text-align:left;font-weight:650;color:var(--ink2);white-space:nowrap}
+td.txt{text-align:left;min-width:150px}td.quote{font-style:italic;min-width:260px;max-width:440px}
+.cmp{min-width:720px}.cmp th:first-child{min-width:205px}
+.cmp tbody tr:nth-child(even),.det tbody tr:nth-child(even),.ev tbody tr:nth-child(even){background:var(--surface2)}
+.sc{font-weight:750;min-width:58px;border:0;border-radius:8px}
 .sc.n2,.sc.p2{background:var(--n2);color:var(--on-strong)}.sc.p2{background:var(--p2)}
 .sc.n1{background:var(--n1);color:var(--on-soft)}.sc.p1{background:var(--p1);color:var(--on-soft)}
-.sc.z{background:var(--z);color:var(--ink)}.sc.na{color:var(--muted);font-weight:400}
+.sc.z{background:var(--z);color:var(--ink)}.sc.na{color:var(--muted);font-weight:500}
 tr.skipped td{color:var(--muted)}tr.skipped td strong{font-weight:500}
-details{background:var(--surface);border:1px solid var(--grid);border-radius:8px;margin:8px 0;padding:8px 12px}
-details>.scroll{margin-top:8px;border:0}summary{cursor:pointer}
-.badge{display:inline-block;font-size:12px;padding:1px 8px;border-radius:10px;border:1px solid var(--ink2);color:var(--ink2);margin-left:6px}
-.legend{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px;color:var(--ink2);margin:8px 0 0}
-.legend span.sw{display:inline-block;min-width:34px;text-align:center;border-radius:5px;padding:1px 4px;font-weight:600}
-.notes{background:var(--surface);border:1px solid var(--grid);border-left:4px solid var(--accent);border-radius:8px;padding:4px 18px}
-.hint{display:inline-block;width:15px;height:15px;line-height:13px;border:1px solid var(--muted);border-radius:50%;
-font:italic 600 11px/13px Georgia,serif;text-align:center;color:var(--muted);cursor:help;vertical-align:1px}
-code{font-size:13px;background:var(--z);padding:0 4px;border-radius:4px}footer{margin-top:40px;font-size:13px;color:var(--muted)}
+details{background:var(--surface);border:1px solid var(--grid);border-radius:14px;margin:12px 0;
+padding:15px 18px;box-shadow:var(--shadow)}
+details[open]{border-color:color-mix(in srgb,var(--accent) 45%,var(--grid))}
+details>.scroll{margin-top:14px;border:0;box-shadow:none}
+summary{cursor:pointer;line-height:1.5}summary::marker{color:var(--accent)}
+.badge{display:inline-block;font-size:12px;font-weight:700;padding:2px 9px;border-radius:999px;
+background:var(--accent-soft);color:var(--accent);margin-left:6px}
+.legend{display:flex;gap:7px;align-items:center;flex-wrap:wrap;font-size:13px;color:var(--ink2);margin:10px 0 0}
+.legend span.sw{display:inline-block;min-width:36px;text-align:center;border-radius:6px;padding:2px 5px;font-weight:750}
+.notes{background:var(--accent-soft);border:1px solid var(--grid);border-left:4px solid var(--accent);
+border-radius:12px;padding:12px 20px;margin:14px 0}
+.notes p:first-child{margin-top:4px}.notes p:last-child{margin-bottom:4px}
+.hint{display:inline-grid;place-items:center;width:17px;height:17px;border:1px solid var(--muted);
+border-radius:50%;font:700 11px/1 system-ui;color:var(--muted);cursor:help;vertical-align:1px}
+.caveat{padding:12px 16px;border:1px solid var(--grid);border-radius:12px;background:var(--surface2);color:var(--ink2)}
+.section-intro{max-width:850px;color:var(--muted);margin:0 0 16px}
+.insights ul{padding-left:22px}.insights li{padding:5px 0}
+.index-list{width:100%}.index-list td:first-child{text-align:left;font-weight:750}
+.index-list td:first-child a{text-decoration:none}
+code{font-size:13px;background:var(--z);padding:2px 5px;border-radius:5px}
+footer{margin-top:48px;padding-top:20px;border-top:1px solid var(--grid);font-size:14px;color:var(--muted)}
+@media(max-width:760px){main{padding:18px 14px 48px}.hero{padding:22px 18px;border-radius:16px}
+.kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.kpi{padding:13px}
+.kpi span{font-size:12px}.lede{font-size:16px}th,td{padding:10px 11px}details{padding:12px}
+.det{min-width:980px}.ev{min-width:850px}}
+@media(max-width:380px){.kpis{grid-template-columns:1fr 1fr}.kpi strong{font-size:23px}}
 """
 
 
@@ -425,7 +472,9 @@ def _legend() -> str:
             "derecha · «–» no aplica</span></div>")
 
 
-def build_day_report(cfg: Config, conn: sqlite3.Connection, date: str) -> Path | None:
+def build_day_report(
+    cfg: Config, conn: sqlite3.Connection, date: str, output_dir: Path | None = None,
+) -> Path | None:
     eps = _programs(conn, date)
     if not eps:
         log.info("%s: sin programas segmentados; no se genera informe", date)
@@ -460,45 +509,57 @@ def build_day_report(cfg: Config, conn: sqlite3.Connection, date: str) -> Path |
         [e["id"] for e in eps])]
     total_v = sum(m["verified"] for m in metrics.values())
     total_q = sum(m["quotes"] for m in metrics.values())
+    analyzed_stories = sum(m["analysed"] for m in metrics.values())
+    total_stories = sum(m["n"] for m in metrics.values())
     nav = " ".join(f"<a href='#{a}'>{t}</a>" for a, t in (
         *[(f.lower(), f) for f in franjas], ("observaciones", "Observaciones") if notes else ("", ""),
         ("noticias", "Misma noticia"), ("hallazgos", "Hallazgos"), ("programas", "Detalle")) if a)
 
     page = f"""<!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>telesesgo · {_e(date)}</title><style>{CSS}</style></head>
+<meta name="description" content="Comparativa de informativos de {_e(_date_label(date))}: cobertura, encuadre y citas verificadas.">
+<title>Informativos · {_e(date)}</title><style>{CSS}</style></head>
 <body><main>
-<p class="small"><a href="index.html">← Todos los informes</a></p>
-<h1>Telediarios del {_e(date)}</h1>
-<p class="muted">{len(eps)} ediciones: {_e(', '.join(f"{e['channel']} — {e['program']}" for e in eps))}</p>
+<p><a class="back" href="index.html">← Todos los informes</a></p>
+<header class="hero"><p class="eyebrow">telesesgo · análisis comparado</p>
+<h1>Informativos del {_e(_date_label(date))}</h1>
+<p class="lede">Qué noticias destacaron las cadenas, cómo las encuadraron y dónde difiere su tratamiento.</p>
+<p class="small muted">{_e(' · '.join(f"{e['channel']} — {e['program']}" for e in eps))}</p></header>
+<section class="kpis" aria-label="Resumen del día">
+<div class="kpi"><strong>{len(eps)}</strong><span>ediciones analizadas</span></div>
+<div class="kpi"><strong>{analyzed_stories} / {total_stories}</strong><span>piezas con análisis</span></div>
+<div class="kpi"><strong>{len(events)}</strong><span>noticias comparadas entre cadenas</span></div>
+<div class="kpi"><strong>{total_v} / {total_q}</strong><span>citas verificadas</span></div>
+</section>
 <nav>{nav}</nav>
+<p class="caveat small"><strong>Cómo leerlo:</strong> las puntuaciones resumen una interpretación automática, no son hechos objetivos.
+Las citas verificadas permiten revisar la evidencia; compara más de un día antes de sacar conclusiones generales.</p>
 {_legend()}
 {tables}
 {notes}
 {events_html}
-{highlights}
+<section class="insights">{highlights}</section>
 {_program_details(conn, eps, prog_label)}
 <footer>
 <p><strong>Método.</strong> Transcripción automática con Whisper; segmentación y puntuación por pieza con
 {_e(', '.join(models) or '–')} (versión de prompt {_e(', '.join(versions) or '–')}). Citas verificadas contra la transcripción:
 {total_v} de {total_q}. Las medias de cada programa solo incluyen las piezas puntuadas; sumarios y autopromociones no
 se puntúan.</p>
-<p><strong>Cautelas.</strong> Las puntuaciones son un instrumento de medida, no un dato: valida una muestra con codificación
-humana antes de sacar conclusiones. Un solo día no basta para caracterizar a una cadena.</p>
 <p>Generado el {datetime.now().strftime('%Y-%m-%d %H:%M')} · observaciones automáticas en
 <code>{_e(npath.parent)}/{_e(date)}-mediodia.md</code> y <code>-noche.md</code>; notas a mano en <code>{_e(npath.name)}</code>.
 Las citas de las observaciones automáticas que no aparecen en la transcripción se marcan como no verificadas.</p>
 </footer></main></body></html>"""
-    out = reports_dir(cfg) / f"{date}.html"
+    rdir = output_dir if output_dir is not None else reports_dir(cfg)
+    out = rdir / f"{date}.html"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(page, encoding="utf-8")
-    build_index(cfg, conn)
+    build_index(cfg, conn, output_dir=output_dir)
     log.info("Informe HTML: %s", out)
     return out
 
 
-def build_index(cfg: Config, conn: sqlite3.Connection) -> Path:
-    rdir = reports_dir(cfg)
+def build_index(cfg: Config, conn: sqlite3.Connection, output_dir: Path | None = None) -> Path:
+    rdir = output_dir if output_dir is not None else reports_dir(cfg)
     rdir.mkdir(parents=True, exist_ok=True)
     rows = []
     for f in sorted(rdir.glob("????-??-??.html"), reverse=True):
@@ -511,9 +572,12 @@ def build_index(cfg: Config, conn: sqlite3.Connection) -> Path:
         rows.append(f"<tr><td class='txt'><a href='{_e(f.name)}'>{_e(date)}</a></td><td>{n}</td><td>{ev}</td><td>{has_notes}</td></tr>")
     page = f"""<!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>telesesgo · informes</title><style>{CSS}</style></head>
-<body><main><h1>Informes de telesesgo</h1>
-<div class="scroll"><table><thead><tr><th>Fecha</th><th>Ediciones</th><th>Noticias cruzadas</th><th>Observaciones</th></tr></thead>
+<meta name="description" content="Informes comparativos de informativos: cobertura, encuadres y citas verificadas.">
+<title>Informes · telesesgo</title><style>{CSS}</style></head>
+<body><main><header class="hero"><p class="eyebrow">telesesgo · archivo</p><h1>Informes de informativos</h1>
+<p class="lede">Explora qué cubrió cada cadena y compara el tratamiento de las noticias compartidas.</p></header>
+<h2>Fechas disponibles</h2><p class="section-intro">Selecciona un día para abrir su comparativa. Los datos se generan automáticamente y deben leerse como indicios, no como una clasificación definitiva de los medios.</p>
+<div class="scroll"><table class="index-list"><thead><tr><th scope="col">Fecha</th><th scope="col">Ediciones</th><th scope="col">Noticias compartidas</th><th scope="col">Observaciones</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table></div></main></body></html>"""
     out = rdir / "index.html"
     out.write_text(page, encoding="utf-8")

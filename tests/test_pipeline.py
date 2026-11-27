@@ -46,6 +46,16 @@ def test_verify_quote_tolerates_punctuation_and_accents():
     assert not ok
 
 
+def test_story_excerpt_keeps_only_piece_and_neighboring_lines():
+    from telesesgo.analyze import _story_excerpt
+
+    lines = [Line(i, float(i), float(i + 1), f"línea {i}") for i in range(12)]
+    excerpt = _story_excerpt(lines, 5, 6)
+    assert "[2]" in excerpt and "[9]" in excerpt
+    assert "[5]" in excerpt and "[6]" in excerpt
+    assert "[1]" not in excerpt and "[10]" not in excerpt
+
+
 def test_line_seconds_ignores_out_of_range_and_duplicates():
     assert line_seconds(LINES, [2, 2, 4], lo=1, hi=3) == 8.0
 
@@ -95,7 +105,13 @@ class FakeLlm:
         self.calls = []
         self.match_ids = story_ids_for_match
 
-    def structured(self, *, system, content, output, max_tokens=64000):
+    def cache_context(self, *, system, content, ttl_s=3600):
+        return SimpleNamespace(
+            contents=[block["text"] for block in content if block.get("type", "text") == "text"],
+            close=lambda: None,
+        )
+
+    def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None):
         self.calls.append(output.__name__)
         if output is Segmentation:
             data = {"stories": [_story(0, 0, fmt="sumario_titulares"), _story(1, 3), _story(4, 4, section="deportes")]}
@@ -149,7 +165,7 @@ def test_end_to_end_with_fake_llm(env):
 
 # --- Informe HTML --------------------------------------------------------------
 
-def test_html_report_after_match(env):
+def test_html_report_after_match(env, tmp_path):
     from telesesgo.htmlreport import build_day_report, notes_path
 
     cfg, conn = env
@@ -168,11 +184,17 @@ def test_html_report_after_match(env):
 
     out = build_day_report(cfg, conn, "2026-11-12")
     page = out.read_text(encoding="utf-8")
+    original = out.read_bytes()
     assert "Cargas policiales" in page            # acontecimiento cruzado
     assert "«cierra filas»" in page                # cita verificada destacada
     assert "frase inventada" not in page           # las no verificadas no se muestran
     assert "<strong>Clave</strong>" in page and "<script>x" not in page  # notas escapadas
     assert (out.parent / "index.html").exists()
+
+    alternate = build_day_report(cfg, conn, "2026-11-12", output_dir=tmp_path / "reports2")
+    assert alternate == tmp_path / "reports2" / "2026-11-12.html"
+    assert alternate.exists() and (alternate.parent / "index.html").exists()
+    assert out.read_bytes() == original
 
 
 def test_markdown_to_html_escapes_and_formats():
@@ -271,6 +293,48 @@ def test_gemini_structured_parses_and_maps_usage():
     assert call["config"].thinking_config.thinking_level is not None  # Gemini 3.x: thinking_level
 
 
+def test_gemini_context_cache_is_reused_and_usage_is_recorded():
+    from telesesgo.config import LlmConfig
+    from telesesgo.llm import Llm
+
+    class FakeCaches:
+        def __init__(self):
+            self.created = []
+            self.deleted = []
+
+        def create(self, **kwargs):
+            self.created.append(kwargs)
+            return SimpleNamespace(name="cached/episode", usage_metadata=SimpleNamespace(total_token_count=120))
+
+        def delete(self, name):
+            self.deleted.append(name)
+
+    models = _FakeModels([
+        _resp('{"events": []}'),
+        _resp('{"events": []}'),
+    ])
+    caches = FakeCaches()
+    llm = Llm(LlmConfig(model="gemini-2.5-flash-lite"), SimpleNamespace(models=models, caches=caches))
+    cached = llm.cache_context(system="shared system", content=[{"type": "text", "text": "episode transcript"}])
+    try:
+        _, first = llm.structured(system="shared system", content=[{"type": "text", "text": "task 1"}],
+                                  output=EventMatching, cached_context=cached)
+        _, second = llm.structured(system="shared system", content=[{"type": "text", "text": "task 2"}],
+                                   output=EventMatching, cached_context=cached)
+    finally:
+        cached.close()
+
+    assert len(caches.created) == 1
+    cache_config = caches.created[0]["config"]
+    assert cache_config.system_instruction == "shared system"
+    assert cache_config.contents[0].parts[0].text == "episode transcript"
+    assert [call["contents"] for call in models.calls] == [["task 1"], ["task 2"]]
+    assert all(call["config"].cached_content == "cached/episode" for call in models.calls)
+    assert first.usage.cache_creation_input_tokens == 120
+    assert second.usage.cache_creation_input_tokens is None
+    assert caches.deleted == ["cached/episode"]
+
+
 def test_gemini_retries_quota_errors_then_fails_on_truncation(monkeypatch):
     from google.genai import errors
 
@@ -279,11 +343,59 @@ def test_gemini_retries_quota_errors_then_fails_on_truncation(monkeypatch):
     monkeypatch.setattr(llm_mod.time, "sleep", lambda s: None)
     quota = errors.ClientError(429, {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}})
     models = _FakeModels([quota, _resp("{}", finish="MAX_TOKENS")])
-    llm = llm_mod.Llm(LlmConfig(model="gemini-2.5-flash", max_retries=2), SimpleNamespace(models=models))
+    llm = llm_mod.Llm(LlmConfig(model="gemini-3.1-flash-lite", fallback_models=["gemini-2.5-flash"], max_retries=2),
+                      SimpleNamespace(models=models))
     with pytest.raises(llm_mod.LlmError, match="truncada"):
         llm.structured(system="s", content=[{"type": "text", "text": "a"}], output=EventMatching)
-    assert len(models.calls) == 2                                     # un reintento tras el 429
+    # el 429 por minuto enfría el modelo y la petición pasa al siguiente sin esperar
+    assert [c["model"] for c in models.calls] == ["gemini-3.1-flash-lite", "gemini-2.5-flash"]
     assert models.calls[1]["config"].thinking_config.thinking_budget  # Gemini 2.x: thinking_budget
+
+
+def test_gemini_switches_models_on_daily_quota_without_retrying(monkeypatch):
+    from google.genai import errors
+
+    from telesesgo import llm as llm_mod
+    from telesesgo.config import LlmConfig
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: pytest.fail("no debe esperar ante cuota diaria"))
+    exhausted = errors.ClientError(429, {"error": {
+        "code": 429,
+        "message": "Generate content requests per day limit exceeded on Free Tier.",
+        "status": "RESOURCE_EXHAUSTED",
+    }})
+    models = _FakeModels([exhausted, _resp('{"events": []}')])
+    llm = llm_mod.Llm(
+        LlmConfig(model="gemini-3.8-flash", fallback_models=["gemini-2.5-flash-lite"]),
+        SimpleNamespace(models=models),
+    )
+
+    result, _ = llm.structured(system="s", content=[{"type": "text", "text": "a"}], output=EventMatching)
+
+    assert result.events == []
+    assert [call["model"] for call in models.calls] == ["gemini-3.8-flash", "gemini-2.5-flash-lite"]
+
+
+def test_gemini_stops_when_all_models_reach_daily_quota(monkeypatch):
+    from google.genai import errors
+
+    from telesesgo import llm as llm_mod
+    from telesesgo.config import LlmConfig
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: pytest.fail("no debe reintentar una cuota diaria agotada"))
+    exhausted = errors.ClientError(429, {"error": {
+        "code": 429,
+        "message": "Generate content requests per day limit exceeded on Free Tier.",
+        "status": "RESOURCE_EXHAUSTED",
+    }})
+    models = _FakeModels([exhausted, exhausted])
+    llm = llm_mod.Llm(
+        LlmConfig(model="gemini-2.5-flash-lite", fallback_models=["gemini-3.1-flash-lite"]),
+        SimpleNamespace(models=models),
+    )
+
+    with pytest.raises(llm_mod.LlmError, match="cuota diaria de todos los modelos"):
+        llm.structured(system="s", content=[{"type": "text", "text": "a"}], output=EventMatching)
+
+    assert [call["model"] for call in models.calls] == ["gemini-2.5-flash-lite", "gemini-3.1-flash-lite"]
 
 
 def test_gemini_does_not_retry_bad_request():
@@ -449,7 +561,7 @@ def test_edition_notes_dossier_quote_check_and_report(env):
         "same_story": [], "caveats": ["Solo dos ediciones."]}
 
     class NotesLlm:
-        def structured(self, *, system, content, output, max_tokens=64000):
+        def structured(self, *, system, content, output, max_tokens=64000, stage=None):
             assert output is EditionNotes and "SOLO lo que hay en el dossier" in system
             return output.model_validate(data), SimpleNamespace(model="gemini-test", usage=None, stop_reason="STOP")
 
@@ -487,16 +599,27 @@ def test_source_quotes_are_not_editorializing_of_the_program(env):
     data["editorializing_evidence"] = [_q("empezando por el ministro Marlaska", 2)]
 
     class L(FakeLlm):
-        def structured(self, *, system, content, output, max_tokens=64000):
+        def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None):
             if output is StoryAnalysis:
                 return output.model_validate(data), SimpleNamespace(model="m", usage=None, stop_reason="STOP")
-            return super().structured(system=system, content=content, output=output)
+            return super().structured(system=system, content=content, output=output, cached_context=cached_context)
 
     analyze_episode(cfg, conn, L(), conn.execute("SELECT * FROM episodes WHERE id = 1").fetchone())
     rows = {r["dimension"]: r for r in conn.execute("SELECT * FROM evidence WHERE dimension IN ('loaded_language', 'editorializing')")}
     assert rows["loaded_language"]["voice"] == "fuente" and rows["loaded_language"]["speaker"] == "Ione Belarra"
     assert rows["loaded_language"]["voice_source"] == "actores"
     assert conn.execute("SELECT editorializing FROM stories WHERE episode_id = 1 AND ord = 2").fetchone()[0] == 0
+
+
+def test_prompts_attribute_controversial_quotes_and_name_the_speaker():
+    from telesesgo import prompts
+
+    analysis = prompts.ANALYSIS_SYSTEM.format(political_context="")
+    assert "Una entradilla como" in analysis and "aunque falte Hnn" in analysis
+    assert "no demuestra sesgo ni equivale a" in analysis
+    assert "No infieras sesgo de otra cadena" in analysis
+    assert "nombra al hablante junto a la cita" in prompts.NOTES_SYSTEM
+    assert "no que la cadena respalde sus palabras" in prompts.NOTES_SYSTEM
 
 
 def _speakers(conn, ep_id, rows):
@@ -528,11 +651,12 @@ def test_diarization_roles_drive_attribution(env):
          "connotation": "negativa", "target": "Moncloa"}]
 
     class L(FakeLlm):
-        def structured(self, *, system, content, output, max_tokens=64000):
+        def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None):
             if output is StoryAnalysis:
-                assert "H01: Ione Belarra" in content[0]["text"] and "] 00:12 H01| Tiene que caer" in content[0]["text"]
+                assert cached_context and "H01: Ione Belarra" in cached_context.contents[0]
+                assert "] 00:12 H01| Tiene que caer" in content[0]["text"]
                 return output.model_validate(data), SimpleNamespace(model="m", usage=None, stop_reason="STOP")
-            return super().structured(system=system, content=content, output=output)
+            return super().structured(system=system, content=content, output=output, cached_context=cached_context)
 
     ep = conn.execute("SELECT * FROM episodes WHERE id = 1").fetchone()
     segment_episode(cfg, conn, FakeLlm(), ep)
@@ -671,3 +795,143 @@ def test_downloads_start_before_pending_diarization(tmp_path, monkeypatch):
     cli._download_and_transcribe(cfg, conn, [1], transcribe=False,
                                  while_downloading=lambda: seen.append(started.wait(2)))
     assert seen == [True]  # la descarga ya estaba en marcha mientras se hacía el trabajo de GPU pendiente
+
+
+# --- Router de cuotas ---------------------------------------------------------
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+        self.slept = []
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.t += s
+
+
+def _router(limits=None, clock=None):
+    from datetime import datetime, timezone
+
+    from telesesgo.quota import QuotaRouter
+    clock = clock or FakeClock()
+    return QuotaRouter(limits, clock=clock, sleep=clock.sleep,
+                       now=lambda: datetime(2026, 11, 27, 12, tzinfo=timezone.utc)), clock
+
+
+def test_router_spreads_over_models_before_hitting_rpm():
+    from telesesgo.quota import Limits
+    router, clock = _router({"a": Limits(rpm=2), "b": Limits(rpm=1)}, )
+    router.safety = 1.0
+    picks = [router.acquire(["a", "b"]) for _ in range(3)]
+    assert picks == ["a", "a", "b"] and clock.slept == []
+    assert router.acquire(["a", "b"]) == "a"          # espera lo justo a que salga la primera de la ventana
+    assert 59 < sum(clock.slept) < 62
+
+
+def test_router_respects_tpm_and_daily_limits():
+    from telesesgo.quota import Limits, QuotaExhausted
+    router, clock = _router({"a": Limits(tpm=10_000, rpd=3)})
+    router.safety = 1.0
+    router.acquire(["a"], tokens=8000)
+    router.acquire(["a"], tokens=8000)                # no cabe en el minuto: espera
+    assert clock.slept and 59 < clock.slept[0] < 62
+    router.acquire(["a"], tokens=10)
+    with pytest.raises(QuotaExhausted):
+        router.acquire(["a"])                         # 3 por día
+
+
+def test_router_seeds_daily_count_from_db(env):
+    from telesesgo.quota import Limits, QuotaExhausted
+    cfg, conn = env
+    usage = SimpleNamespace(input_tokens=1, output_tokens=1)
+    for _ in range(2):
+        db.log_usage(conn, None, "analyze", "a-001", usage, "STOP")
+    conn.execute("UPDATE llm_usage SET created_at = '2026-11-27 09:00:00'")  # 01:00 en el Pacífico: hoy
+    db.log_usage(conn, None, "analyze", "a", usage, "STOP")
+    conn.execute("UPDATE llm_usage SET created_at = '2026-11-27 07:00:00' WHERE id = 3")  # ayer en el Pacífico
+    router, _ = _router({"a": Limits(rpd=2)})
+    router.safety = 1.0
+    router.seed_from_db(conn)
+    with pytest.raises(QuotaExhausted):
+        router.acquire(["a"])
+
+
+def test_parse_google_rate_limit_details():
+    from google.genai import errors
+
+    from telesesgo.quota import parse_rate_limit
+    daily = errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota", "details": [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [
+            {"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier", "quotaValue": "20"}]},
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "58339s"}]}})
+    info = parse_rate_limit(daily)
+    assert (info.daily, info.limit, info.retry_after, info.cache_storage) == (True, 20, 58339.0, False)
+    minute = errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                                "message": "Quota exceeded. Please retry in 7.5s."}})
+    info = parse_rate_limit(minute)
+    assert (info.daily, info.retry_after) == (False, 7.5)
+    storage = errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message":
+        "TotalCachedContentStorageTokensPerModelFreeTier limit exceeded for model x: limit=0, requested=3299"}})
+    assert parse_rate_limit(storage).cache_storage
+
+
+def test_cache_storage_429_falls_back_to_inline_without_waiting(monkeypatch):
+    """Nivel gratuito: crear la caché da 429 de almacenamiento. No se reintenta: se envía en línea y no se
+    vuelve a intentar la caché con ese modelo."""
+    from google.genai import errors
+
+    from telesesgo import llm as llm_mod
+    from telesesgo.config import LlmConfig
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: pytest.fail("no debe esperar"))
+
+    class NoCache:
+        created = 0
+
+        def create(self, **kw):
+            NoCache.created += 1
+            raise errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message":
+                "TotalCachedContentStorageTokensPerModelFreeTier limit exceeded for model m: limit=0"}})
+
+    models = _FakeModels([_resp('{"events": []}') for _ in range(3)])
+    llm = llm_mod.Llm(LlmConfig(model="gemini-3.1-flash-lite", fallback_models=[]),
+                      SimpleNamespace(models=models, caches=NoCache()))
+    for ep in range(2):  # dos episodios: la caché solo se intenta una vez por modelo y proceso
+        cached = llm.cache_context(system="sys", content=[{"type": "text", "text": f"índice {ep}"}])
+        llm.structured(system="sys", content=[{"type": "text", "text": "pieza"}], output=EventMatching,
+                       cached_context=cached, stage="analyze")
+        cached.close()
+    assert NoCache.created == 1
+    assert models.calls[1]["contents"] == ["índice 1", "pieza"]
+    assert models.calls[1]["config"].system_instruction == "sys"
+
+
+def test_stage_models_and_effort(monkeypatch):
+    from telesesgo.config import LlmConfig
+    from telesesgo.llm import Llm
+    models = _FakeModels([_resp('{"events": []}'), _resp('{"events": []}')])
+    llm = Llm(LlmConfig(model="gemini-3.1-flash-lite", fallback_models=[], stage_models={"segment": ["gemini-3.8-flash"]},
+                        effort_by_stage={"segment": "low"}), SimpleNamespace(models=models))
+    llm.structured(system="s", content=[{"type": "text", "text": "a"}], output=EventMatching, stage="segment")
+    llm.structured(system="s", content=[{"type": "text", "text": "a"}], output=EventMatching, stage="analyze")
+    assert [c["model"] for c in models.calls] == ["gemini-3.8-flash", "gemini-3.1-flash-lite"]
+    assert [c["config"].thinking_config.thinking_level.value for c in models.calls] == ["LOW", "MEDIUM"]
+
+
+def test_priority_slots_serve_segmentation_first():
+    import threading
+
+    from telesesgo.quota import PrioritySlots
+    slots, order = PrioritySlots(1), []
+    slots.acquire(1)                                  # ocupado
+    threads = [threading.Thread(target=lambda p=p: (slots.acquire(p), order.append(p), slots.release()))
+               for p in (1, 1, 0)]
+    for t in threads:
+        t.start()
+        threading.Event().wait(0.05)                  # que entren en la cola en este orden
+    slots.release()
+    for t in threads:
+        t.join(2)
+    assert order == [0, 1, 1]

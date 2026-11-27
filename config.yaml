@@ -96,20 +96,37 @@ stt:
 llm:
   provider: gemini
   # `./scripts/telesesgo llm-check` lista los modelos de tu clave y prueba estos.
-  # «flash» para el análisis (calidad); los «lite» quedan de reserva (más cuota gratuita, menos finos).
-  model: gemini-3.5-flash-lite
-  # Si el principal está saturado (503), no responde o no existe, se pasa al siguiente y se sigue con él.
-  fallback_models: [gemini-3.1-flash-lite, gemini-3.8-flash]   # gemini-2.5-flash da 404 con esta clave
-  effort: high                # low|medium|high|xhigh: profundidad de razonamiento
-  max_workers: 4              # piezas de un episodio analizadas en paralelo
-  max_concurrency: 4          # tope global de peticiones simultáneas (bájalo si ves muchos 429)
+  # Orden de preferencia. En el nivel gratuito cada modelo tiene su propia cuota diaria: el router usa el
+  # primero con margen y pasa al siguiente antes de llegar al límite (ver `limits`).
+  # gemini-2.5-flash-lite da 404 con esta clave (27/11/2026); gemini-2.5-flash se retira el 1/12/2026.
+  model: gemini-3.1-flash-lite
+  fallback_models: [gemini-3.5-flash-lite, gemini-3.6-flash, gemini-3.8-flash, gemini-3.7-flash, gemini-3.5-flash,
+                    gemini-4-hydrogen, gemma-4-26b-a4b-it, gemma-4-31b-it]
+  # Modelos distintos por etapa (segment, analyze, match, notes), si hace falta:
+  # stage_models:
+  #   segment: [gemini-3.8-flash, gemini-3.6-flash, gemini-3.1-flash-lite]
+  effort: medium              # low|medium|high|xhigh: profundidad de razonamiento
+  # Razonamiento por etapa; menos razonamiento = respuestas más rápidas y menos tokens de salida.
+  # effort_by_stage: {segment: low, match: low, notes: low}
+  # Cuotas por modelo (copiarlas de https://aistudio.google.com/rate-limit). Las que falten se aprenden de
+  # los 429 (traen el límite). Lo ya gastado hoy (día del Pacífico; se reinicia a las 9:00 de Madrid) se lee
+  # de la BD al arrancar.
+  limits:
+    gemini-3.6-flash: {rpd: 20}
+    gemini-3.8-flash: {rpd: 20}
+  quota_safety: 0.9           # no pasar del 90 % de cada cuota
+  # Caché explícita del índice de cada episodio: no existe en el nivel gratuito (cuota 0). Ponlo a true con
+  # facturación activada.
+  context_cache: false
+  max_workers: 2              # piezas de un episodio analizadas en paralelo
+  max_concurrency: 4          # peticiones simultáneas en total; la segmentación pasa delante del análisis
   max_retries: 6              # reintentos ante 429 (cuota) o 5xx
   # false: solo las piezas políticas reciben análisis detallado (cultura, sucesos, etc. quedan sin puntuar).
   # Ahorra ~40% de llamadas. Pon true para analizarlo todo, como hasta ahora.
   analyze_non_political: false
   # Observaciones de Gemini por franja (data/notes/<fecha>-mediodia.md / -noche.md) al final de `run`.
   write_notes: true
-  prompt_version: v2          # v2: atribución de cada cita a medio/fuente y hablantes. Súbelo al cambiar prompts o modelo
+  prompt_version: v5          # v5: salida compacta y caché de contexto por episodio
 
 # Contexto político que se inyecta en los prompts. REVÍSALO: la clasificación
 # Gobierno/oposición depende de él y cambia con el tiempo.

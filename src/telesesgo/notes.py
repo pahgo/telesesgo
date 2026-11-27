@@ -174,7 +174,7 @@ def write_edition_notes(cfg: Config, conn: sqlite3.Connection, llm, date: str, f
     dossier, allowed = build_dossier(cfg, conn, date, franja)
     system = prompts.NOTES_SYSTEM.format(political_context=cfg.political_context)
     notes, msg = llm.structured(system=system, content=[{"type": "text", "text": dossier}], output=EditionNotes,
-                                max_tokens=16000)
+                                max_tokens=8000, stage="notes")
     db.log_usage(conn, None, "notes", msg.model, msg.usage, msg.stop_reason)
 
     transcripts = [_norm(" ".join(r[0] for r in conn.execute(

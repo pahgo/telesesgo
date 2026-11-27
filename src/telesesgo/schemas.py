@@ -73,7 +73,7 @@ VOICE_HELP = ("medio = lo dice el propio informativo (presentador, redactor, rep
 class Quote(BaseModel):
     quote: str = Field(description="Fragmento LITERAL copiado de la transcripción (5-40 palabras)")
     line: int = Field(description="Índice de la línea donde aparece")
-    speaker: str = Field(description="Quién pronuncia el fragmento: nombre, o 'presentador', 'reportero', 'manifestante'...")
+    speaker: str = Field(description="Quién pronuncia el fragmento: nombre identificado por la transcripción o el contexto; si no, rol descriptivo como 'fuente no identificada', 'presentador' o 'reportero'. No atribuir a presentador por defecto")
     voice: Voice = Field(description=VOICE_HELP)
     note: str = Field(description="Por qué este fragmento apoya la valoración")
 
@@ -94,7 +94,7 @@ class ActorMention(BaseModel):
 class LoadedTerm(BaseModel):
     quote: str = Field(description="Expresión literal con carga valorativa")
     line: int
-    speaker: str = Field(description="Quién la pronuncia: nombre, o 'presentador', 'reportero'...")
+    speaker: str = Field(description="Quién la pronuncia: nombre identificado por la transcripción o el contexto; si no, rol descriptivo. No atribuir a presentador por defecto")
     voice: Voice = Field(description=VOICE_HELP + ". Solo cuenta como lenguaje cargado del informativo si es 'medio'")
     connotation: Literal["positiva", "negativa"]
     target: str = Field(description="Actor o asunto al que se aplica")

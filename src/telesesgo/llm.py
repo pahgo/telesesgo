@@ -1,8 +1,10 @@
 """Cliente de Gemini (Google AI Studio) con salida estructurada validada con pydantic.
 
 Credenciales: variable GEMINI_API_KEY (o GOOGLE_API_KEY), normalmente en el fichero .env del proyecto.
-Las peticiones concurrentes se limitan con un semáforo global para no chocar con el límite de peticiones
-por minuto de la cuenta; los 429/5xx se reintentan con espera exponencial.
+El modelo de cada petición lo elige `quota.QuotaRouter` según la cuota que le queda a cada uno (RPM, TPM,
+RPD), para no llegar a los 429; las peticiones simultáneas se limitan con una cola con prioridad (la
+segmentación pasa delante del análisis). Los 5xx y fallos de red se reintentan y, si se repiten, se aparta
+el modelo unos minutos.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ from typing import TypeVar
 from pydantic import BaseModel, ValidationError
 
 from .config import LlmConfig
+from .quota import STAGE_PRIORITY, Limits, PrioritySlots, QuotaExhausted, QuotaRouter, parse_rate_limit
 
 log = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
@@ -71,8 +74,107 @@ def _text_of(content: list[dict]) -> list[str]:
     return [block["text"] for block in content if block.get("type", "text") == "text" and block.get("text")]
 
 
+def _daily_quota_exceeded(exc: BaseException) -> bool:
+    return parse_rate_limit(exc).daily
+
+
+def _cache_unavailable(exc) -> bool:
+    """400/403 (modelo o tamaño sin caché) o 429 de almacenamiento de caché (0 en el nivel gratuito)."""
+    code = getattr(exc, "code", None)
+    return code in (400, 403) or (code == 429 and parse_rate_limit(exc).cache_storage)
+
+
+class ContextCache:
+    """Contexto común de un episodio, cacheado explícitamente por modelo durante un máximo de una hora.
+
+    Si un modelo no admite caché (o la cuenta no tiene cuota de caché), se marca en `unavailable`, que
+    comparte todo el proceso: no se vuelve a intentar con ese modelo y el contexto se envía en línea,
+    al principio de la petición, para aprovechar la caché implícita del proveedor."""
+
+    def __init__(self, client, slots, system: str, contents: list[str], ttl_s: int = 3600,
+                 unavailable: set[str] | None = None, enabled: bool = True):
+        self.client = client
+        self.slots = slots
+        self.system = system
+        self.contents = contents
+        self.ttl_s = ttl_s
+        self.enabled = enabled
+        self._lock = threading.Lock()
+        self._names: dict[str, str] = {}
+        self._unavailable = unavailable if unavailable is not None else set()
+        self._pending_write_tokens: dict[str, int | None] = {}
+
+    def name_for(self, model: str) -> str | None:
+        if not self.enabled:
+            return None
+        with self._lock:
+            if model in self._names:
+                return self._names[model]
+            if model in self._unavailable:
+                return None
+
+            from google.genai import errors, types
+
+            content = types.Content(
+                role="user",
+                parts=[types.Part.from_text(text=text) for text in self.contents],
+            )
+            try:
+                with _slot(self.slots, 0):
+                    cached = self.client.caches.create(
+                        model=model,
+                        config=types.CreateCachedContentConfig(
+                            system_instruction=self.system,
+                            contents=[content],
+                            ttl=f"{self.ttl_s}s",
+                        ),
+                    )
+            except errors.APIError as exc:
+                if not _cache_unavailable(exc):
+                    raise
+                detail = (getattr(exc, "message", None) or str(exc)).splitlines()[0][:160]
+                log.warning("Sin caché de contexto con %s (%s); se envía en línea", model, detail)
+                self._unavailable.add(model)
+                return None
+
+            self._names[model] = cached.name
+            metadata = getattr(cached, "usage_metadata", None)
+            self._pending_write_tokens[model] = getattr(metadata, "total_token_count", None)
+            return cached.name
+
+    def inline_contents(self) -> list[str]:
+        return list(self.contents)
+
+    def take_write_tokens(self, model: str) -> int | None:
+        with self._lock:
+            return self._pending_write_tokens.pop(model, None)
+
+    def close(self) -> None:
+        from google.genai import errors
+
+        with self._lock:
+            caches = list(self._names.items())
+            self._names.clear()
+        for model, name in caches:
+            try:
+                with _slot(self.slots, 0):
+                    self.client.caches.delete(name)
+            except (errors.APIError, *_transient_errors()) as exc:
+                log.warning("No se pudo eliminar la caché de %s (expirará en %d s): %s",
+                            model, self.ttl_s, str(exc).splitlines()[0][:160])
+
+
+def _slot(slots, priority: int):
+    return slots.slot(priority) if isinstance(slots, PrioritySlots) else slots
+
+
+def estimate_tokens(*texts: str) -> int:
+    """Aproximación barata (castellano: ~3,5 caracteres por token) para reservar TPM."""
+    return int(sum(len(t) for t in texts) / 3.5) + 50
+
+
 class Llm:
-    def __init__(self, cfg: LlmConfig, client=None):
+    def __init__(self, cfg: LlmConfig, client=None, *, router: QuotaRouter | None = None):
         self.cfg = cfg
         if client is None:
             from google import genai
@@ -81,83 +183,126 @@ class Llm:
             key = api_key()
             if not key:
                 raise LlmError("Falta GEMINI_API_KEY: añádela al fichero .env del proyecto (ver README)")
-            client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=cfg.timeout_s * 1000))
+            client = genai.Client(api_key=key, http_options=types.HttpOptions(
+                timeout=cfg.timeout_s * 1000, api_version="v1beta"))
         self.client = client
-        self._slots = threading.BoundedSemaphore(max(1, cfg.max_concurrency))
-        self._model_lock = threading.Lock()
-        self._active = 0  # índice en self.models del modelo en uso
+        self._slots = PrioritySlots(max(1, cfg.max_concurrency))
+        self._no_cache: set[str] = set()
+        self.router = router or QuotaRouter(
+            {m: Limits(**lim.model_dump()) for m, lim in cfg.limits.items()},
+            safety=cfg.quota_safety, sleep=lambda s: time.sleep(s))
 
     @property
     def models(self) -> list[str]:
         return list(dict.fromkeys([self.cfg.model, *self.cfg.fallback_models]))
 
-    def _config(self, model: str, system: str, output: type[BaseModel], max_tokens: int):
+    def models_for(self, stage: str) -> list[str]:
+        return list(dict.fromkeys(self.cfg.stage_models.get(stage) or self.models))
+
+    def effort_for(self, stage: str) -> str:
+        return self.cfg.effort_by_stage.get(stage, self.cfg.effort)
+
+    def seed_quota(self, conn) -> None:
+        """Lo ya gastado hoy (día del Pacífico) cuenta para la cuota diaria de cada modelo."""
+        self.router.seed_from_db(conn)
+
+    def quota_summary(self) -> str:
+        return self.router.summary()
+
+    def cache_context(self, *, system: str, content: list[dict], ttl_s: int = 3600) -> ContextCache:
+        return ContextCache(self.client, self._slots, system, _text_of(content), ttl_s,
+                            unavailable=self._no_cache, enabled=self.cfg.context_cache)
+
+    def _config(self, model: str, system: str, output: type[BaseModel], max_tokens: int,
+                cached_content: str | None = None, effort: str | None = None):
         from google.genai import types
 
+        effort = effort or self.cfg.effort
         if model.startswith("gemini-2"):
-            thinking = types.ThinkingConfig(thinking_budget=THINKING_BUDGET[self.cfg.effort])
+            thinking = types.ThinkingConfig(thinking_budget=THINKING_BUDGET[effort])
+        elif model.startswith("gemma-"):  # Gemma solo admite MINIMAL o HIGH
+            thinking = types.ThinkingConfig(thinking_level="MINIMAL" if effort == "low" else "HIGH")
         else:
-            thinking = types.ThinkingConfig(thinking_level=THINKING_LEVEL[self.cfg.effort])
-        return types.GenerateContentConfig(
-            system_instruction=system,
+            thinking = types.ThinkingConfig(thinking_level=THINKING_LEVEL[effort])
+        config = types.GenerateContentConfig(
+            system_instruction=system if cached_content is None else None,
+            cached_content=cached_content,
             response_mime_type="application/json",
             response_json_schema=gemini_schema(output),
             max_output_tokens=max_tokens,
             thinking_config=thinking,
         )
+        return config
 
-    def _switch(self, failed: str, reason: str) -> bool:
-        """Pasa al siguiente modelo de reserva (para todos los hilos). False si no quedan."""
-        with self._model_lock:
-            models = self.models
-            if models[self._active] != failed:  # otro hilo ya cambió de modelo
-                return True
-            if self._active + 1 >= len(models):
-                return False
-            self._active += 1
-            log.warning("Gemini: %s con %s; se pasa a %s", reason, failed, models[self._active])
-            return True
-
-    def _call(self, *, system: str, contents: list[str], output: type[BaseModel], max_tokens: int):
-        """generate_content con reintentos (cuota, red) y cambio a un modelo de reserva si el actual está
-        saturado (503 repetidos) o no existe (404)."""
+    def _call(self, *, system: str, contents: list[str], output: type[BaseModel], max_tokens: int,
+              cached_context: ContextCache | None = None, stage: str = "other"):
+        """generate_content con el modelo que elija el router (cuota) y reintentos ante red y saturación."""
         from google.genai import errors
 
-        delay, attempt, overloaded = 5.0, 0, 0
+        models = self.models_for(stage)
+        priority = STAGE_PRIORITY.get(stage, 1)
+        effort = self.effort_for(stage)
+        tokens = estimate_tokens(system, *contents, *(cached_context.contents if cached_context else []))
+        delay, attempt, overloaded, limited = 5.0, 0, 0, 0
+        last_model = None
         while True:
-            model = self.models[self._active]
+            try:
+                model = self.router.acquire(models, tokens, max_wait_s=self.cfg.max_quota_wait_s)
+            except QuotaExhausted as exc:
+                raise LlmError(f"Gemini agotó la cuota diaria de todos los modelos configurados; {exc}") from exc
+            if model != last_model:
+                overloaded = 0
+            last_model = model
             attempt += 1
             try:
-                with self._slots:
-                    return model, self.client.models.generate_content(
-                        model=model, contents=contents, config=self._config(model, system, output, max_tokens))
+                cache_name = cached_context.name_for(model) if cached_context else None
+                request_contents = contents
+                if cached_context and not cache_name:
+                    request_contents = [*cached_context.inline_contents(), *contents]
+                with self._slots.slot(priority):
+                    response = self.client.models.generate_content(
+                        model=model,
+                        contents=request_contents,
+                        config=self._config(model, system, output, max_tokens, cache_name, effort),
+                    )
+                self.router.success(model)
+                um = getattr(response, "usage_metadata", None)
+                self.router.record_tokens(model, tokens, getattr(um, "prompt_token_count", None))
+                cache_write_tokens = cached_context.take_write_tokens(model) if cached_context else None
+                return model, response, cache_write_tokens
             except errors.APIError as exc:
                 code = getattr(exc, "code", None)
                 detail = (getattr(exc, "message", None) or str(exc)).splitlines()[0][:160]
-                if code == 404 and self._switch(model, "modelo no disponible (404)"):
-                    attempt, overloaded, delay = 0, 0, 5.0
+                if code == 404:
+                    self.router.disable(model, "no disponible con esta clave (404)")
                     continue
-                if code in (500, 503):
-                    overloaded += 1
-                    if overloaded >= self.cfg.overload_retries and self._switch(model, f"{code} repetidos ({detail})"):
-                        attempt, overloaded, delay = 0, 0, 5.0
+                if code == 429:
+                    info = parse_rate_limit(exc)
+                    limited += 1
+                    if info.cache_storage and cached_context:  # cuota de caché, no de peticiones
+                        self._no_cache.add(model)
                         continue
+                    self.router.rate_limited(model, info)
+                    if limited > 4 * max(1, self.cfg.max_retries) and not info.daily:
+                        raise LlmError(f"Gemini 429 repetidos con {model}: {detail}") from exc
+                    continue  # el router espera lo justo o pasa a otro modelo
                 if code not in RETRY_STATUS or attempt > self.cfg.max_retries:
                     raise LlmError(f"Gemini {code} con {model}: {detail}") from exc
-                wait = min(120.0, delay) * (1 + random.random() / 2)
-                log.warning("Gemini %s con %s (intento %d/%d): %s. Reintento en %.0f s",
-                            code, model, attempt, self.cfg.max_retries, detail, wait)
+                overloaded += 1
+                log.warning("Gemini %s con %s (intento %d/%d): %s", code, model, attempt, self.cfg.max_retries, detail)
             except _transient_errors() as exc:  # sin respuesta en timeout_s, red caída...
                 kind = "sin respuesta" if "timeout" in type(exc).__name__.lower() else "error de red"
-                overloaded += 1
-                if overloaded >= self.cfg.overload_retries and self._switch(model, f"{kind} repetido"):
-                    attempt, overloaded, delay = 0, 0, 5.0
-                    continue
                 if attempt > self.cfg.max_retries:
                     raise LlmError(f"Gemini {kind} con {model}: {type(exc).__name__} {exc}") from exc
-                wait = min(120.0, delay)
-                log.warning("Gemini %s con %s (%s); reintento en %.0f s", kind, model, type(exc).__name__, wait)
-            time.sleep(wait)
+                overloaded += 1
+                log.warning("Gemini %s con %s (%s)", kind, model, type(exc).__name__)
+            # 5xx o red: tras `overload_retries` seguidos se aparta el modelo (cortocircuito) y el router
+            # elige otro; antes, se reintenta el mismo tras una espera corta.
+            if overloaded >= self.cfg.overload_retries:
+                self.router.overloaded(model)
+                overloaded = 0
+                continue
+            time.sleep(min(60.0, delay) * (1 + random.random() / 2))
             delay *= 2
 
     def structured(
@@ -167,9 +312,18 @@ class Llm:
         content: list[dict],
         output: type[T],
         max_tokens: int = 64000,
+        cached_context: ContextCache | None = None,
+        stage: str = "other",
     ) -> tuple[T, object]:
         """Devuelve (objeto validado, metadatos con model/usage/stop_reason) o lanza LlmError."""
-        used, resp = self._call(system=system, contents=_text_of(content), output=output, max_tokens=max_tokens)
+        used, resp, cache_write_tokens = self._call(
+            system=system,
+            contents=_text_of(content),
+            output=output,
+            max_tokens=max_tokens,
+            cached_context=cached_context,
+            stage=stage,
+        )
 
         feedback = getattr(resp, "prompt_feedback", None)
         if feedback is not None and getattr(feedback, "block_reason", None):
@@ -192,7 +346,7 @@ class Llm:
             # los tokens de razonamiento se facturan como salida
             output_tokens=(getattr(um, "candidates_token_count", None) or 0) + (getattr(um, "thoughts_token_count", None) or 0),
             cache_read_input_tokens=getattr(um, "cached_content_token_count", None),
-            cache_creation_input_tokens=None,
+            cache_creation_input_tokens=cache_write_tokens,
         )
         model = getattr(resp, "model_version", None) or used
         return parsed, SimpleNamespace(model=model, usage=usage, stop_reason=finish)
@@ -211,7 +365,7 @@ def check(cfg: LlmConfig) -> None:
     names = []
     for m in client.models.list():
         actions = getattr(m, "supported_actions", None) or []
-        if "gemini" in m.name and (not actions or "generateContent" in actions):
+        if ("gemini" in m.name or "gemma" in m.name) and (not actions or "generateContent" in actions):
             names.append(m.name.removeprefix("models/"))
     candidates = list(dict.fromkeys([cfg.model, *cfg.fallback_models]))
     print("Modelos Gemini disponibles con tu clave (* = principal, r = reserva):")

@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 
 from . import db
 from .config import Config, load_config
@@ -167,7 +168,13 @@ def cmd_transcribe(cfg, conn, args):
 
 def _llm(cfg):
     from .llm import Llm
-    return Llm(cfg.llm)
+    llm = Llm(cfg.llm)
+    conn = db.connect(cfg.db_path)
+    try:
+        llm.seed_quota(conn)
+    finally:
+        conn.close()
+    return llm
 
 
 def cmd_analyze(cfg, conn, args):
@@ -201,13 +208,13 @@ def cmd_match(cfg, conn, args):
     write_reports(cfg, conn, dates)
 
 
-def write_reports(cfg, conn, dates) -> None:
+def write_reports(cfg, conn, dates, output_dir: Path | None = None) -> None:
     """Regenera el informe HTML de cada fecha. Un fallo aquí no debe tumbar el pipeline."""
     from .htmlreport import build_day_report
     for d in dates:
         started, t0, ok = _now(), time.monotonic(), False
         try:
-            path = build_day_report(cfg, conn, d)
+            path = build_day_report(cfg, conn, d, output_dir=output_dir)
             ok = True
             if path:
                 print(f"Informe: {path}")
@@ -233,7 +240,7 @@ def cmd_timings(cfg, conn, args):
 def cmd_html(cfg, conn, args):
     dates = args.date or [r[0] for r in conn.execute(
         "SELECT DISTINCT e.air_date FROM episodes e JOIN stories s ON s.episode_id = e.id ORDER BY 1 DESC")]
-    write_reports(cfg, conn, dates)
+    write_reports(cfg, conn, dates, output_dir=Path(args.output_dir) if args.output_dir else None)
 
 
 def cmd_run(cfg, conn, args):
@@ -450,6 +457,7 @@ def main(argv=None):
     s.set_defaults(fn=cmd_status)
     s = sub.add_parser("html", help="generar los informes HTML (por defecto, todas las fechas con piezas)")
     s.add_argument("--date", nargs="*", help="YYYY-MM-DD")
+    s.add_argument("--output-dir", help="carpeta de salida alternativa (p. ej. reports2)")
     s.set_defaults(fn=cmd_html)
     s = sub.add_parser("timings", help="tiempos de cada paso del pipeline")
     s.add_argument("--date", help="YYYY-MM-DD (fecha de emisión)")

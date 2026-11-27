@@ -12,7 +12,7 @@ from rapidfuzz import fuzz
 
 from . import db, prompts, voices
 from .config import Config
-from .llm import Llm, LlmError
+from .llm import ContextCache, Llm, LlmError
 from .schemas import EventMatching, Quote, Segmentation, Story, StoryAnalysis
 from .transcribe import Line, load_lines
 
@@ -47,7 +47,8 @@ def segment_episode(cfg: Config, conn: sqlite3.Connection, llm: Llm, ep: sqlite3
     legend = voices.legend(conn, ep["id"])
     content = [{"type": "text", "text": f"Informativo: {ep['channel']} — {ep['program']} — {ep['air_date']}\n\n"
                                         + prompts.render_transcript(lines, legend)}]
-    seg, msg = llm.structured(system=system, content=content, output=Segmentation)
+    seg, msg = llm.structured(system=system, content=content, output=Segmentation, max_tokens=16000,
+                              stage="segment")
     db.log_usage(conn, ep["id"], "segment", msg.model, msg.usage, msg.stop_reason)
     if legend and seg.speakers:  # quién es cada voz, y aprender las voces con nombre para próximos episodios
         voices.apply_llm_ids(conn, ep["id"], seg.speakers)
@@ -139,14 +140,22 @@ def line_seconds(lines: list[Line], idxs: list[int], lo: int, hi: int) -> float:
 
 # --- Análisis por pieza ------------------------------------------------------
 
-def _analyze_one(cfg: Config, llm: Llm, system: str, transcript_block: dict, ep: sqlite3.Row, st: sqlite3.Row):
+def _story_excerpt(lines: list[Line], start_line: int, end_line: int) -> str:
+    """Transcripción de la pieza y hasta tres líneas a cada lado, conservando los índices originales."""
+    lo, hi = max(0, start_line - 3), min(len(lines), end_line + 4)
+    return prompts.render_transcript(lines[lo:hi])
+
+
+def _analyze_one(cfg: Config, llm: Llm, system: str, cached_context: ContextCache, ep: sqlite3.Row,
+                 st: sqlite3.Row, lines: list[Line]):
     task = prompts.ANALYSIS_TASK.format(
         ord=st["ord"], start_line=st["start_line"], end_line=st["end_line"], headline=st["headline"],
         section=st["section"], story_format=st["story_format"], channel=ep["channel"], program=ep["program"],
         air_date=ep["air_date"],
     )
-    return llm.structured(system=system, content=[transcript_block, {"type": "text", "text": task}],
-                          output=StoryAnalysis, max_tokens=32000)
+    task += "\n\n" + _story_excerpt(lines, st["start_line"], st["end_line"])
+    return llm.structured(system=system, content=[{"type": "text", "text": task}], output=StoryAnalysis,
+                          max_tokens=12000, cached_context=cached_context, stage="analyze")
 
 
 def store_analysis(cfg: Config, conn: sqlite3.Connection, story: sqlite3.Row, lines: list[Line],
@@ -230,9 +239,18 @@ def analyze_episode(cfg: Config, conn: sqlite3.Connection, llm: Llm, ep: sqlite3
         return 0
 
     system = prompts.ANALYSIS_SYSTEM.format(political_context=cfg.political_context)
-    # Todas las piezas del episodio comparten este prefijo (transcripción completa): Gemini lo reutiliza
-    # con su caché implícita, que abarata y acelera las llamadas siguientes.
-    transcript_block = {"type": "text", "text": prompts.render_transcript(lines, voices.legend(conn, ep["id"]))}
+    legend = voices.legend(conn, ep["id"])
+    outline = "\n".join(
+        f"{r['ord']}. [{r['section']}] {r['headline']} — {r['summary'] or ''}" for r in rows
+    )
+    common_context = (
+        f"Informativo: {ep['channel']} — {ep['program']} — {ep['air_date']}\n"
+        "Índice de piezas (solo contexto; no usar como evidencia):\n"
+        f"{outline}"
+        + (f"\n\nHablantes:\n{legend}" if legend else "")
+    )
+    # Se cachean las instrucciones y el índice; cada petición incluye solo la pieza y su contexto próximo.
+    cached_context = llm.cache_context(system=system, content=[{"type": "text", "text": common_context}])
 
     done, failures = 0, 0
 
@@ -252,21 +270,26 @@ def analyze_episode(cfg: Config, conn: sqlite3.Connection, llm: Llm, ep: sqlite3
         if on_progress:
             on_progress(done + failures, len(todo))
 
-    # La primera llamada va sola para que la caché del prefijo esté lista; el resto la reutiliza en paralelo.
-    first, rest = todo[0], todo[1:]
     try:
-        handle(first, _analyze_one(cfg, llm, system, transcript_block, ep, first))
-    except LlmError as exc:
-        failed(first, exc)
+        # La primera llamada crea la caché antes de abrir el pool de análisis paralelo.
+        first, rest = todo[0], todo[1:]
+        try:
+            handle(first, _analyze_one(cfg, llm, system, cached_context, ep, first, lines))
+        except LlmError as exc:
+            failed(first, exc)
 
-    with ThreadPoolExecutor(max_workers=cfg.llm.max_workers) as pool:
-        futures = {pool.submit(_analyze_one, cfg, llm, system, transcript_block, ep, st): st for st in rest}
-        for fut in as_completed(futures):
-            st = futures[fut]
-            try:
-                handle(st, fut.result())
-            except LlmError as exc:
-                failed(st, exc)
+        with ThreadPoolExecutor(max_workers=cfg.llm.max_workers) as pool:
+            futures = {
+                pool.submit(_analyze_one, cfg, llm, system, cached_context, ep, st, lines): st for st in rest
+            }
+            for fut in as_completed(futures):
+                st = futures[fut]
+                try:
+                    handle(st, fut.result())
+                except LlmError as exc:
+                    failed(st, exc)
+    finally:
+        cached_context.close()
 
     if failures:
         db.set_status(conn, ep["id"], "segmented", error=f"{failures} piezas sin analizar")
@@ -290,7 +313,7 @@ def match_events(cfg: Config, conn: sqlite3.Connection, llm: Llm, air_date: str)
         return 0
     listing = "\n".join(f"{r['id']} | {r['channel']} | {r['program']} | {r['section']} | {r['headline']} | {r['summary']}" for r in rows)
     result, msg = llm.structured(system=prompts.MATCH_SYSTEM, content=[{"type": "text", "text": f"Fecha: {air_date}\n\n{listing}"}],
-                                 output=EventMatching)
+                                 output=EventMatching, max_tokens=16000, stage="match")
     db.log_usage(conn, None, "match", msg.model, msg.usage, msg.stop_reason)
 
     valid = {r["id"] for r in rows}
