@@ -749,13 +749,24 @@ def test_diarize_assigns_speakers_and_embeddings(tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: moves.append(("empty", None)))
     import faster_whisper
     monkeypatch.setattr(faster_whisper, "decode_audio", lambda path, sampling_rate: np.zeros(16000, dtype=np.float32))
+    monkeypatch.setattr(tr, "_diar_on", {})
     lines = [Line(l.idx, l.start, l.end, l.text) for l in LINES]
-    speakers = tr.diarize(tmp_path / "a.opus", lines, cfg.stt.diarization)
+    exclusive = cfg.stt.diarization.model_copy(update={"keep_loaded": False})
+    speakers = tr.diarize(tmp_path / "a.opus", lines, exclusive)
     assert [l.speaker for l in lines] == ["SPEAKER_00", "SPEAKER_00", "SPEAKER_01", "SPEAKER_00", "SPEAKER_00"]
     assert speakers["SPEAKER_01"][0] == 8.0 and list(speakers["SPEAKER_01"][1]) == [0, 1.0, 0]
     # GPU en exclusiva: Whisper liberado antes, diarización a la GPU, y de vuelta a la CPU al terminar
     assert moves == [("to", "cuda"), ("run", False), ("to", "cpu"), ("empty", None)]
     assert not tr._model_cache
+
+    # Por defecto, los dos modelos se quedan en la GPU: pyannote solo se mueve la primera vez
+    moves.clear()
+    tr._model_cache["whisper"] = object()
+    for _ in range(2):
+        tr.diarize(tmp_path / "a.opus", lines, cfg.stt.diarization)
+    assert moves == [("to", "cuda"), ("run", True), ("run", True)]
+    assert tr._model_cache
+    tr._model_cache.clear()
 
 
 def test_reset_analysis_keeps_transcripts(env):

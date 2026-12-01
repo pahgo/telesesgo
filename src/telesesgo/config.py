@@ -39,7 +39,10 @@ class DiarizationConfig(BaseModel):
     enabled: bool = False
     model: str = "pyannote/speaker-diarization-community-1"
     device: str = "auto"                # auto|cuda|cpu (si la GPU se queda sin memoria, se pasa a CPU)
-    batch_size: int = 32                # fragmentos por lote (pyannote trae 1, mucho más lento)
+    batch_size: int = 16                # fragmentos por lote (pyannote trae 1, mucho más lento; 32 desborda 4 GB)
+    # Mantener Whisper y pyannote cargados a la vez en la GPU, sin moverlos entre episodios (cambiar de uno a
+    # otro cuesta ~10-15 s por episodio). Si falta memoria, se libera Whisper y, si aún no cabe, se usa la CPU.
+    keep_loaded: bool = True
     # Reconocimiento de voces conocidas (coseno entre huellas normalizadas)
     match_threshold: float = 0.75       # parecido mínimo (coseno) para dar por reconocida una voz; habitual 0.60-0.80
     match_min_seconds: float = 8.0      # voz mínima de un hablante para intentar reconocerlo

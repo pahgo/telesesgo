@@ -87,7 +87,8 @@ stt:
     enabled: true
     model: pyannote/speaker-diarization-community-1
     device: auto              # auto|cuda|cpu
-    batch_size: 32            # fragmentos por lote (pyannote trae 1, mucho más lento)
+    batch_size: 16            # fragmentos por lote; 32 desborda los 4 GB junto a Whisper (medido 27/11: 16 es el más rápido)
+    keep_loaded: true         # Whisper y pyannote a la vez en la GPU, sin cambiar de uno a otro en cada episodio
     match_threshold: 0.75     # parecido mínimo (coseno) para reconocer una voz; habitual 0.60-0.80, 0.75 es exigente
     match_min_seconds: 8      # voz mínima de un hablante para intentar reconocerlo
     learn_min_seconds: 20     # voz mínima para añadirlo a la biblioteca

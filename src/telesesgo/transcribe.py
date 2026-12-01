@@ -31,8 +31,9 @@ _model_cache: dict[tuple, object] = {}
 
 
 def release_whisper() -> None:
-    """Libera Whisper de la GPU (4 GB no dan para Whisper y la diarización a la vez: si no caben, Windows pasa parte
-    a la memoria del sistema y todo va varias veces más lento). Se vuelve a cargar en ~2 s cuando haga falta."""
+    """Libera Whisper de la GPU. Solo hace falta si no caben los dos modelos (con `diarization.keep_loaded` y lotes
+    de 16, Whisper int8_float16 y pyannote caben en 4 GB: ~3 GB de pico). Si no caben, Windows pasa parte a la
+    memoria del sistema y todo va varias veces más lento. Se vuelve a cargar en ~3-8 s cuando haga falta."""
     if _model_cache:
         _model_cache.clear()
         import gc
@@ -123,6 +124,7 @@ def _mmss(seconds: float) -> str:
 
 
 _diar_cache: dict[str, object] = {}
+_diar_on: dict[str, str] = {}  # dispositivo en el que está cada pipeline de diarización
 
 
 def _diarization_pipeline(dc):
@@ -163,22 +165,41 @@ def diarize(audio_path: Path, lines: list[Line], dc) -> dict[str, tuple[float, o
     audio = decode_audio(str(audio_path), sampling_rate=16000)
     inp = {"waveform": torch.from_numpy(audio)[None], "sample_rate": 16000}
     device = _diar_device(dc)
+    keep = dc.keep_loaded and device == "cuda"
     if device == "cuda":
-        release_whisper()  # la GPU, solo para la diarización mientras dura
-        pipe.to(torch.device("cuda"))
+        if not keep:
+            release_whisper()  # la GPU, solo para la diarización mientras dura
+        if _diar_on.get(dc.model) != "cuda":
+            pipe.to(torch.device("cuda"))
+            _diar_on[dc.model] = "cuda"
     try:
         try:
             result = pipe(inp)
         except (RuntimeError, torch.OutOfMemoryError) as exc:
             if "out of memory" not in str(exc).lower() or device != "cuda":
                 raise
-            log.warning("Diarización sin memoria en la GPU; se repite en CPU (más lento)")
-            pipe.to(torch.device("cpu"))
             torch.cuda.empty_cache()
-            result = pipe(inp)
+            result = None
+            if keep and _model_cache:  # primero, sacar a Whisper de la GPU y repetir allí
+                log.warning("Diarización sin memoria en la GPU junto a Whisper; se libera Whisper y se repite")
+                release_whisper()
+                torch.cuda.empty_cache()
+                try:
+                    result = pipe(inp)
+                except (RuntimeError, torch.OutOfMemoryError) as exc2:
+                    if "out of memory" not in str(exc2).lower():
+                        raise
+                    torch.cuda.empty_cache()
+            if result is None:
+                log.warning("Diarización sin memoria en la GPU; se repite en CPU (más lento)")
+                pipe.to(torch.device("cpu"))
+                _diar_on[dc.model] = "cpu"
+                torch.cuda.empty_cache()
+                result = pipe(inp)
     finally:
-        if device == "cuda":  # devolver la GPU a Whisper
+        if device == "cuda" and not keep:  # devolver la GPU a Whisper
             pipe.to(torch.device("cpu"))
+            _diar_on[dc.model] = "cpu"
             torch.cuda.empty_cache()
     # pyannote 4: DiarizeOutput con la versión sin solapes y una huella por hablante
     annotation = getattr(result, "exclusive_speaker_diarization", None) or getattr(result, "speaker_diarization", result)
