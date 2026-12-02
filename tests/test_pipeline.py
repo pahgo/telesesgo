@@ -9,7 +9,7 @@ import pytest
 from telesesgo import db
 from telesesgo.analyze import analyze_episode, line_seconds, match_events, normalize_stories, segment_episode, verify_quote
 from telesesgo.config import Config
-from telesesgo.schemas import EventMatching, Segmentation, StoryAnalysis
+from telesesgo.schemas import BatchAnalysis, EventMatching, PoliticalContext, Segmentation, StoryAnalysis, WikipediaTitles
 from telesesgo.transcribe import Line
 
 LINES = [
@@ -67,6 +67,12 @@ def _story(a, b, section="politica_nacional", fmt="pieza_editada", headline="x")
             "story_format": fmt, "tags": ["t"], "is_political": section != "deportes"}
 
 
+def _loaded(quote, line, speaker="presentador", voice="medio", target="Gobierno", connotation="negativa"):
+    return {"quote": quote, "line": line, "speaker": speaker, "voice": voice, "kind": "metafora_hiperbole",
+            "connotation": connotation, "target": target, "explanation": "sugiere disciplina de bloque",
+            "neutral_alternative": "respalda al ministro"}
+
+
 def _dim(score, quote=None, line=None):
     ev = [{"quote": quote, "line": line, "speaker": "presentador", "voice": "medio", "note": "n"}] if quote else []
     return {"score": score, "rationale": "r", "evidence": ev}
@@ -92,11 +98,21 @@ ANALYSIS = {
                         "voice": "medio", "note": "n"}],
     "source_balance": "desequilibrado",
     "missing_perspectives": ["sindicatos policiales"],
-    "loaded_language": [{"quote": "frase inventada que no está", "line": 1, "speaker": "presentador", "voice": "medio",
-                         "connotation": "negativa", "target": "Gobierno"}],
+    "loaded_language": [_loaded("frase inventada que no está", 1, target="Gobierno"),
+                        _loaded("cierra filas", 3, target="Moncloa")],
     "editorializing": False,
     "editorializing_evidence": [],
     "selection_notes": "",
+}
+
+
+POLITICAL_CONTEXT = {
+    "reference_date": "2026-11-12", "national_government": "Gobierno de coalición presidido por Pedro Sánchez",
+    "government_parties": ["PSOE", "Sumar"], "parliamentary_partners": ["ERC"], "opposition_parties": ["PP (Feijóo)"],
+    "key_figures": [{"name": "Fernando Grande-Marlaska", "role": "ministro del Interior", "party": "PSOE"}],
+    "regional_governments": [{"community": "Madrid", "president": "Isabel Díaz Ayuso", "parties": ["PP"]}],
+    "current_affairs": ["Elecciones generales convocadas para el 29 de noviembre"], "classification_notes": [],
+    "unconfirmed": [],
 }
 
 
@@ -104,6 +120,11 @@ class FakeLlm:
     def __init__(self, story_ids_for_match=None):
         self.calls = []
         self.match_ids = story_ids_for_match
+        self.tasks = []          # texto de cada petición de análisis
+        self.analysis = ANALYSIS
+
+    def models_for(self, stage):
+        return ["gemini-3.5-flash", "gemma-4-31b-it"]
 
     def cache_context(self, *, system, content, ttl_s=3600):
         return SimpleNamespace(
@@ -111,16 +132,35 @@ class FakeLlm:
             close=lambda: None,
         )
 
-    def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None):
+    def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None, **kw):
         self.calls.append(output.__name__)
+        if output is WikipediaTitles:
+            return output.model_validate({"titles": ["Tercer Gobierno de Pedro Sánchez", "Antena 3 Noticias"]}), \
+                SimpleNamespace(model="fake", usage=None, stop_reason="STOP")
+        if output is PoliticalContext:
+            msg = SimpleNamespace(model="fake", usage=None, stop_reason="STOP",
+                                  sources=[{"title": "lamoncloa.gob.es", "url": "https://www.lamoncloa.gob.es/"}])
+            return output.model_validate(POLITICAL_CONTEXT), msg
         if output is Segmentation:
             data = {"stories": [_story(0, 0, fmt="sumario_titulares"), _story(1, 3), _story(4, 4, section="deportes")]}
-        elif output is StoryAnalysis:
-            data = ANALYSIS
+        elif output is BatchAnalysis:
+            import re
+            text = "".join(b["text"] for b in content)
+            self.tasks.append(text)
+            pieces = [int(n) for n in re.findall(r"=== Pieza (\d+)", text)]
+            data = {"analyses": [{"piece": n, "analysis": self.analysis} for n in pieces]}
         else:
             data = {"events": [{"label": "Cargas policiales", "section": "politica_nacional", "story_ids": self.match_ids}]}
         msg = SimpleNamespace(model="fake", usage=SimpleNamespace(input_tokens=1, output_tokens=1), stop_reason="end_turn")
         return output.model_validate(data), msg
+
+
+@pytest.fixture(autouse=True)
+def offline_wikipedia(monkeypatch):
+    """Sin red: Wikipedia no devuelve nada salvo que la prueba lo simule."""
+    from telesesgo import context
+    monkeypatch.setattr("telesesgo.wiki.page_at", lambda title, date, lang="es", **kw: None)
+    monkeypatch.setattr(context, "_search_unavailable", False)
 
 
 @pytest.fixture
@@ -551,17 +591,20 @@ def test_edition_notes_dossier_quote_check_and_report(env):
     match_events(cfg, conn, llm, "2026-11-12")
 
     dossier, allowed = build_dossier(cfg, conn, "2026-11-12", "Noche")
-    assert "MÉTRICAS POR PROGRAMA" in dossier and "Cargas policiales" in dossier and "P1" in dossier and "P2" in dossier
+    assert "MÉTRICAS POR PROGRAMA" in dossier and "Cargas policiales" in dossier
+    # Programas anonimizados: Gemini no ve el nombre de la cadena ni del programa
+    assert "Programa A" in dossier and "Programa B" in dossier
+    assert "Antena 3" not in dossier and "La 1" not in dossier and "P1" not in dossier
     assert allowed  # citas verificadas disponibles para el modelo
 
     good = allowed[0]
     data = {"title": "Marlaska en el centro", "findings": [
-        {"lead": "Ambos abren con Marlaska", "text": f"Las dos cadenas citan «{good}»."},
+        {"lead": "Ambos abren con Marlaska", "text": f"Programa A y Programa B citan «{good}»."},
         {"lead": "Cita inventada", "text": "Un programa dice «esto no lo ha dicho nunca nadie en antena»."}],
         "same_story": [], "caveats": ["Solo dos ediciones."]}
 
     class NotesLlm:
-        def structured(self, *, system, content, output, max_tokens=64000, stage=None):
+        def structured(self, *, system, content, output, max_tokens=64000, stage=None, **kw):
             assert output is EditionNotes and "SOLO lo que hay en el dossier" in system
             return output.model_validate(data), SimpleNamespace(model="gemini-test", usage=None, stop_reason="STOP")
 
@@ -570,6 +613,7 @@ def test_edition_notes_dossier_quote_check_and_report(env):
     assert path.name == "2026-11-12-noche.md" and text.startswith("## Noche: Marlaska en el centro")
     assert f"«{good}»" in text and f"«{good}» *(cita no verificada)*" not in text
     assert "«esto no lo ha dicho nunca nadie en antena» *(cita no verificada)*" in text
+    assert "P1 y P2 citan" in text and "Programa A" not in text  # los nombres reales vuelven al texto final
     assert write_edition_notes(cfg, conn, NotesLlm(), "2026-11-12", "Mediodía") is None  # franja sin programas
 
     html = build_day_report(cfg, conn, "2026-11-12").read_text(encoding="utf-8")
@@ -579,7 +623,7 @@ def test_edition_notes_dossier_quote_check_and_report(env):
 # --- Quién habla: atribución medio/fuente, diarización y biblioteca de voces ----------
 
 def _q(quote, line, speaker="presentador", voice="medio"):
-    return {"quote": quote, "line": line, "speaker": speaker, "voice": voice, "note": "n"}
+    return {"quote": quote, "line": line, "speaker": speaker, "voice": voice, "note": "n", "kind": "juicio_de_valor"}
 
 
 def test_source_quotes_are_not_editorializing_of_the_program(env):
@@ -593,15 +637,14 @@ def test_source_quotes_are_not_editorializing_of_the_program(env):
     segment_episode(cfg, conn, llm, ep)
     data = copy.deepcopy(ANALYSIS)
     # línea 2: la dice Ione Belarra (voice_lines=[2]); el modelo se equivoca y dice que es del medio
-    data["loaded_language"] = [{"quote": "Tiene que caer mucha gente", "line": 2, "speaker": "presentador", "voice": "medio",
-                                "connotation": "negativa", "target": "Marlaska"}]
+    data["loaded_language"] = [_loaded("Tiene que caer mucha gente", 2, target="Marlaska")]
     data["editorializing"] = True
     data["editorializing_evidence"] = [_q("empezando por el ministro Marlaska", 2)]
 
     class L(FakeLlm):
-        def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None):
-            if output is StoryAnalysis:
-                return output.model_validate(data), SimpleNamespace(model="m", usage=None, stop_reason="STOP")
+        def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None, **kw):
+            if output is BatchAnalysis:
+                return output.model_validate({"analyses": [{"piece": 1, "analysis": data}]}), SimpleNamespace(model="m", usage=None, stop_reason="STOP")
             return super().structured(system=system, content=content, output=output, cached_context=cached_context)
 
     analyze_episode(cfg, conn, L(), conn.execute("SELECT * FROM episodes WHERE id = 1").fetchone())
@@ -645,17 +688,15 @@ def test_diarization_roles_drive_attribution(env):
     data = copy.deepcopy(ANALYSIS)
     data["actors"] = []  # sin pistas de actores: solo cuenta la diarización
     data["loaded_language"] = [
-        {"quote": "Tiene que caer mucha gente", "line": 2, "speaker": "presentador", "voice": "medio",
-         "connotation": "negativa", "target": "Marlaska"},
-        {"quote": "cierra filas", "line": 3, "speaker": "Ione Belarra", "voice": "fuente",
-         "connotation": "negativa", "target": "Moncloa"}]
+        _loaded("Tiene que caer mucha gente", 2, target="Marlaska"),
+        _loaded("cierra filas", 3, speaker="Ione Belarra", voice="fuente", target="Moncloa")]
 
     class L(FakeLlm):
-        def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None):
-            if output is StoryAnalysis:
+        def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None, **kw):
+            if output is BatchAnalysis:
                 assert cached_context and "H01: Ione Belarra" in cached_context.contents[0]
                 assert "] 00:12 H01| Tiene que caer" in content[0]["text"]
-                return output.model_validate(data), SimpleNamespace(model="m", usage=None, stop_reason="STOP")
+                return output.model_validate({"analyses": [{"piece": 1, "analysis": data}]}), SimpleNamespace(model="m", usage=None, stop_reason="STOP")
             return super().structured(system=system, content=content, output=output, cached_context=cached_context)
 
     ep = conn.execute("SELECT * FROM episodes WHERE id = 1").fetchone()
@@ -946,3 +987,423 @@ def test_priority_slots_serve_segmentation_first():
     for t in threads:
         t.join(2)
     assert order == [0, 1, 1]
+
+
+# --- Imparcialidad: análisis ciego y lenguaje cargado -----------------------------
+
+def test_llm_never_sees_channel_or_program_names(env):
+    cfg, conn = env
+    conn.execute("UPDATE episodes SET channel = 'CadenaSecreta', program = 'ProgramaSecreto' WHERE id = 1")
+    seen = []
+
+    class Spy(FakeLlm):
+        def cache_context(self, *, system, content, ttl_s=3600):
+            seen.extend([system] + [b["text"] for b in content])
+            return super().cache_context(system=system, content=content, ttl_s=ttl_s)
+
+        def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None, **kw):
+            seen.extend([system] + [b["text"] for b in content])
+            return super().structured(system=system, content=content, output=output, cached_context=cached_context)
+
+    llm = Spy()
+    for eid in (1, 2):
+        segment_episode(cfg, conn, llm, conn.execute("SELECT * FROM episodes WHERE id = ?", (eid,)).fetchone())
+        analyze_episode(cfg, conn, llm, conn.execute("SELECT * FROM episodes WHERE id = ?", (eid,)).fetchone())
+    llm.match_ids = [r["id"] for r in conn.execute("SELECT id FROM stories WHERE ord = 2")]
+    match_events(cfg, conn, llm, "2026-11-12")
+    text = "\n".join(seen)
+    assert "CadenaSecreta" not in text and "ProgramaSecreto" not in text and "Antena 3" not in text
+    assert "Análisis ciego e imparcial" in text
+
+
+def test_prompts_include_impartiality_rules():
+    from telesesgo import prompts
+
+    for system in (prompts.ANALYSIS_SYSTEM, prompts.NOTES_SYSTEM):
+        assert "{impartiality}" not in system and "Prueba de simetría" in system
+        assert "La escaleta es una decisión editorial legítima" in system
+        assert "Hechos frente a tratamiento" in system
+
+
+def test_language_section_explains_loaded_terms_and_opinions(env):
+    import copy
+
+    from telesesgo.htmlreport import build_day_report
+    cfg, conn = env
+    data = copy.deepcopy(ANALYSIS)
+    data["editorializing"] = True
+    data["editorializing_evidence"] = [_q("Moncloa enmarca esta petición en la campaña electoral", 3)]
+
+    class L(FakeLlm):
+        def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None, **kw):
+            if output is BatchAnalysis:
+                return output.model_validate({"analyses": [{"piece": 1, "analysis": data}]}), SimpleNamespace(model="m", usage=None, stop_reason="STOP")
+            return super().structured(system=system, content=content, output=output, cached_context=cached_context)
+
+    for eid in (1, 2):
+        segment_episode(cfg, conn, FakeLlm(), conn.execute("SELECT * FROM episodes WHERE id = ?", (eid,)).fetchone())
+        analyze_episode(cfg, conn, L(), conn.execute("SELECT * FROM episodes WHERE id = ?", (eid,)).fetchone())
+    row = conn.execute("SELECT * FROM evidence WHERE dimension = 'loaded_language' AND quote = 'cierra filas'").fetchone()
+    assert (row["kind"], row["connotation"], row["target"], row["alternative"]) == (
+        "metafora_hiperbole", "negativa", "Moncloa", "respalda al ministro")
+
+    page = build_day_report(cfg, conn, "2026-11-12").read_text(encoding="utf-8")
+    sec = page[page.index("id='lenguaje'"):page.index("id='programas'")]
+    assert "Lenguaje cargado" in sec and "Verbos de atribución que juzgan" in sec and "Lo que no cuenta" in sec
+    assert "«cierra filas»" in sec and "respalda al ministro" in sec and "metáfora o hipérbole" in sec
+    assert "Opiniones del presentador o la redacción" in sec and "juicio de valor" in sec
+    assert "frase inventada" not in sec  # las citas no verificadas no se muestran
+    assert "#b83b45" not in page and "#2864bd" not in page  # sin rojo y azul de partido en la escala
+
+
+# --- Contexto político generado por Gemini --------------------------------------
+
+def test_political_context_is_generated_once_with_search_and_used_in_prompts(env, monkeypatch):
+    from telesesgo import context
+    cfg, conn = env
+    cfg.llm.political_context_search = True
+    calls, systems = [], []
+
+    class L(FakeLlm):
+        def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None, **kw):
+            if output is PoliticalContext:
+                calls.append(kw)
+                assert "No incluyas NADA sobre medios de comunicación" in system
+                assert "2026-11-12" in content[0]["text"]
+            else:
+                systems.append(system)
+            return super().structured(system=system, content=content, output=output, cached_context=cached_context)
+
+    llm = L()
+    for eid in (1, 2):
+        segment_episode(cfg, conn, llm, conn.execute("SELECT * FROM episodes WHERE id = ?", (eid,)).fetchone())
+        analyze_episode(cfg, conn, llm, conn.execute("SELECT * FROM episodes WHERE id = ?", (eid,)).fetchone())
+    assert len(calls) == 1  # una vez por fecha, reutilizado en todas las etapas
+    assert calls[0]["search"] is True and calls[0]["models"] == ["gemini-3.5-flash"]  # Gemma no combina búsqueda y JSON
+    assert all("ministro del Interior" in s and "Notas manuales (config.yaml):\nctx" in s for s in systems)
+    row = context.info(conn, "2026-11-12")
+    assert row["method"] == "busqueda" and "lamoncloa" in row["sources_json"]
+    md = context.context_file(cfg, "2026-11-12").read_text(encoding="utf-8")
+    assert "Fuentes consultadas" in md and "ni presupone que ninguna tenga una orientación política" in md
+
+    from telesesgo.htmlreport import build_day_report
+    page = build_day_report(cfg, conn, "2026-11-12").read_text(encoding="utf-8")
+    assert "Contexto político usado en el análisis" in page and "https://www.lamoncloa.gob.es/" in page
+
+
+def test_political_context_falls_back_to_headlines_previous_day_then_config(env, monkeypatch):
+    from telesesgo import context
+    from telesesgo.llm import LlmError
+    cfg, conn = env
+    cfg.llm.political_context_search = True
+    seen = []
+
+    class NoSearch(FakeLlm):
+        def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None, **kw):
+            seen.append(kw)
+            if kw.get("search"):
+                assert kw["fail_fast"] is True  # sin cuota de búsqueda: se abandona sin esperar
+                raise LlmError("Gemini 429: sin cuota de búsqueda")
+            if output is WikipediaTitles:
+                return super().structured(system=system, content=content, output=output)
+            assert "Es una fecha real" in content[0]["text"] and "Buenas tardes, comenzamos" in content[0]["text"]
+            assert "La 1" not in content[0]["text"] and "Antena 3" not in content[0]["text"]
+            return super().structured(system=system, content=content, output=output, cached_context=cached_context)
+
+    text = context.get(cfg, conn, "2026-11-12", NoSearch())
+    assert text.startswith("AVISO: ficha generada sin búsqueda, a partir de los titulares")
+    assert context.info(conn, "2026-11-12")["method"] == "titulares"
+    context.get(cfg, conn, "2026-11-12", NoSearch(), refresh=True)
+    # búsqueda, títulos de Wikipedia (sin artículos: no hay red), titulares; y al rehacer, ya sin búsqueda
+    assert [k.get("search") for k in seen] == [True, None, False, None, False]
+
+    class Empty(FakeLlm):  # «la fecha es futura»: ficha sin Gobierno ni oposición
+        def structured(self, *, system, content, output, **kw):
+            if output is WikipediaTitles:
+                return super().structured(system=system, content=content, output=output)
+            return output.model_validate({**POLITICAL_CONTEXT, "government_parties": [], "opposition_parties": []}), \
+                SimpleNamespace(model="m", usage=None, stop_reason="STOP")
+
+    conn.execute("INSERT INTO episodes (id, source_key, channel, program, external_id, air_date, url) VALUES"
+                 " (7, 'x', 'c', 'p', 'x7', '2026-11-14', 'u')")
+    conn.execute("INSERT INTO transcript_lines VALUES (7, 0, 0, 1, NULL, 'Buenas noches')")
+    text = context.get(cfg, conn, "2026-11-14", Empty())
+    assert context.info(conn, "2026-11-14") is None and "AVISO: ficha del 2026-11-12, reutilizada" in text
+
+    class Broken(FakeLlm):
+        def structured(self, **kw):
+            raise LlmError("caído")
+
+    assert context.get(cfg, conn, "2027-03-01", Broken()) == "ctx"  # sin ficha reciente: config.yaml
+    cfg.llm.auto_political_context = False
+    assert context.get(cfg, conn, "2026-11-12", NoSearch()) == "ctx"
+
+
+def test_gemini_search_config_adds_google_search_tool():
+    from telesesgo.config import LlmConfig
+    from telesesgo.llm import Llm
+    llm = Llm(LlmConfig(), client=object())
+    assert llm._config("gemini-3.5-flash", "s", PoliticalContext, 100, search=True).tools
+    assert not llm._config("gemini-3.5-flash", "s", PoliticalContext, 100).tools
+
+
+def test_political_context_from_wikipedia_versions_of_that_day(env, monkeypatch):
+    from telesesgo import context, wiki
+    cfg, conn = env
+    asked, tasks = [], []
+
+    def fake_page(title, date, lang="es", **kw):
+        asked.append((title, date))
+        return wiki.Page(title, 123, "2026-11-08T04:59:41Z", f"{title}: Gobierno de PSOE y Sumar")
+
+    monkeypatch.setattr("telesesgo.wiki.page_at", fake_page)
+
+    class L(FakeLlm):
+        def structured(self, *, system, content, output, max_tokens=64000, cached_context=None, stage=None, **kw):
+            if output is PoliticalContext:
+                tasks.append(content[0]["text"])
+            return super().structured(system=system, content=content, output=output, cached_context=cached_context)
+
+    context.get(cfg, conn, "2026-11-12", L())
+    titles = [t for t, _ in asked]
+    assert "Tercer Gobierno de Pedro Sánchez" in titles and "Elecciones generales de España de 2026" in titles
+    assert not any("Antena 3" in t for t in titles)  # nunca se leen artículos sobre medios
+    assert all(d == "2026-11-12" for _, d in asked)  # versión de esa fecha
+    assert "WIKIPEDIA" in tasks[0] and "Gobierno de PSOE y Sumar" in tasks[0] and "Buenas tardes" in tasks[0]
+    row = context.info(conn, "2026-11-12")
+    assert row["method"] == "wikipedia" and "oldid=123" in row["sources_json"]
+
+
+def test_html_to_text_cleans_infobox():
+    from telesesgo.wiki import html_to_text
+    html = ("<table><tr><th>Partido (s)</th><td><a>PSOE</a><br/><a>Sumar</a></td></tr></table>"
+            "<p>Texto<sup class='reference'>[1]</sup> final.</p>")
+    assert html_to_text(html) == "Partido (s): PSOE; Sumar\nTexto final."
+
+
+def test_tidy_removes_government_partners_from_opposition():
+    from telesesgo.context import tidy
+    ctx = PoliticalContext.model_validate({**POLITICAL_CONTEXT, "parliamentary_partners": ["ERC", "EH Bildu"],
+                                           "opposition_parties": ["PP (Feijóo)", "ERC (Gabriel Rufián)", "Sumar"]})
+    out = tidy(ctx)
+    assert out.opposition_parties == ["PP (Feijóo)"]
+    assert "ERC (Gabriel Rufián), Sumar" in out.classification_notes[-1]
+
+
+# --- Análisis por lotes, reglas de evidencia, léxico y RPM ------------------------------------------
+
+def _segment_all(cfg, conn, ids=(1, 2)):
+    for eid in ids:
+        segment_episode(cfg, conn, FakeLlm(), conn.execute("SELECT * FROM episodes WHERE id = ?", (eid,)).fetchone())
+
+
+def test_same_story_of_two_programs_is_analyzed_in_one_blind_request(env):
+    from telesesgo.analyze import analyze_episodes
+    cfg, conn = env
+    conn.execute("UPDATE episodes SET channel = 'CadenaSecreta', program = 'ProgramaSecreto' WHERE id = 1")
+    _segment_all(cfg, conn)
+    llm = FakeLlm([r["id"] for r in conn.execute("SELECT id FROM stories WHERE ord = 2")])
+    assert match_events(cfg, conn, llm, "2026-11-12") == 1
+    assert analyze_episodes(cfg, conn, llm, [1, 2]) == 2
+    assert llm.calls.count("BatchAnalysis") == 1                       # una sola petición para las dos versiones
+    task = llm.tasks[0]
+    assert "Pieza 1 · Programa P" in task and "Pieza 2 · Programa P" in task and "Cargas policiales" in task
+    assert "CadenaSecreta" not in task and "ProgramaSecreto" not in task
+    assert {r[0] for r in conn.execute("SELECT status FROM episodes")} == {"analyzed"}
+
+
+def test_consecutive_pieces_share_a_request_and_missing_ones_are_retried(env):
+    from telesesgo.analyze import analyze_episodes
+    cfg, conn = env
+
+    class Seg(FakeLlm):
+        def structured(self, *, system, content, output, **kw):
+            if output is Segmentation:
+                data = {"stories": [_story(0, 0), _story(1, 1), _story(2, 2), _story(3, 3)]}
+                return output.model_validate(data), SimpleNamespace(model="f", usage=None, stop_reason="STOP")
+            return super().structured(system=system, content=content, output=output, **kw)
+
+    segment_episode(cfg, conn, Seg(), conn.execute("SELECT * FROM episodes WHERE id = 1").fetchone())
+
+    class Forgetful(FakeLlm):
+        def structured(self, *, system, content, output, **kw):
+            res, msg = super().structured(system=system, content=content, output=output, **kw)
+            if output is BatchAnalysis and len(res.analyses) > 1:
+                res.analyses.pop()                                      # el modelo se deja la última pieza
+            return res, msg
+
+    cfg.llm.batch_max_pieces = 3
+    llm = Forgetful()
+    assert analyze_episodes(cfg, conn, llm, [1]) == 4
+    # 4 piezas: un lote de 3 (devuelve 2) + uno de 1; la que falta se repite sola
+    assert sorted(t.count("=== Pieza") for t in llm.tasks) == [1, 1, 3]
+    assert conn.execute("SELECT status FROM episodes WHERE id = 1").fetchone()[0] == "analyzed"
+
+
+def test_evidence_rules_cap_scores_without_verified_media_quotes(env):
+    import copy
+
+    from telesesgo.analyze import analyze_episodes
+    cfg, conn = env
+    _segment_all(cfg, conn, (1,))
+    data = copy.deepcopy(ANALYSIS)
+    # -2 al Gobierno solo con la cita de una fuente (Belarra, línea 2) → -1
+    data["tone_government"] = {"evidence": [{"quote": "Tiene que caer mucha gente", "line": 2, "speaker": "Ione Belarra",
+                                             "voice": "fuente", "note": "n"}], "rationale": "r", "score": -2}
+    # +1 a la oposición con una cita inventada → 0
+    data["tone_opposition"] = _dim(1, "una cita que no existe en la transcripción", 3)
+    # orientación sin cita del informativo → 0
+    data["ideological_lean"] = {"evidence": [], "rationale": "r", "score": 1}
+    data["editorializing"] = True
+    data["editorializing_evidence"] = [_q("frase inventada del presentador", 3)]
+    data["loaded_language"] = [dict(_loaded("cierra filas", 3), neutral_alternative=None)]
+    llm = FakeLlm()
+    llm.analysis = data
+    analyze_episodes(cfg, conn, llm, [1])
+    st = conn.execute("SELECT * FROM stories WHERE episode_id = 1 AND ord = 2").fetchone()
+    assert (st["tone_government"], st["tone_opposition"], st["ideological_lean"], st["editorializing"]) == (-1, 0, 0, 0)
+    import json
+    notes = json.loads(st["rule_notes"])
+    assert any("solo citas de fuentes" in n for n in notes) and any("sin alternativa neutra" in n for n in notes)
+    assert conn.execute("SELECT count(*) FROM evidence WHERE dimension = 'loaded_language'").fetchone()[0] == 0
+
+
+def test_schema_asks_for_evidence_before_scores():
+    from telesesgo.llm import gemini_schema
+    dim = list(gemini_schema(StoryAnalysis)["properties"]["tone_government"]["properties"])
+    assert dim == ["evidence", "rationale", "score"]
+    order = list(gemini_schema(StoryAnalysis)["properties"])
+    assert order.index("loaded_language") < order.index("tone_government") < order.index("lean_confidence")
+
+
+def test_lexicon_finds_terms_without_accents_and_attributes_voice(env):
+    from telesesgo import lexicon
+    from telesesgo.htmlreport import build_day_report
+    cfg, conn = env
+    conn.execute("UPDATE transcript_lines SET text = 'Vox, la formación ULTRADERECHISTA, arremete contra el Gobierno.',"
+                 " speaker = 'SPEAKER_00' WHERE episode_id = 1 AND idx = 1")
+    conn.execute("UPDATE transcript_lines SET text = 'Son unos fachas, dice el portavoz.', speaker = 'SPEAKER_01'"
+                 " WHERE episode_id = 1 AND idx = 2")
+    _speakers(conn, 1, [("SPEAKER_00", 30.0, None), ("SPEAKER_01", 8.0, None)])
+    from telesesgo.schemas import SpeakerId
+    from telesesgo import voices
+    voices.apply_llm_ids(conn, 1, [SpeakerId(label="H01", role="fuente", name="Portavoz", evidence_line=2)])
+    _segment_all(cfg, conn, (1,))
+    rows = {r["note"]: r for r in conn.execute("SELECT * FROM evidence WHERE dimension = 'lexicon'")}
+    assert {"ultraderecha", "arremete / carga contra", "facha"} <= set(rows)
+    assert rows["ultraderecha"]["voice"] == "medio" and rows["facha"]["voice"] == "fuente"
+    assert "ULTRADERECHISTA" in rows["ultraderecha"]["quote"]
+    page = build_day_report(cfg, conn, "2026-11-12").read_text(encoding="utf-8")
+    assert "Detector de léxico" in page
+    # Las del léxico no cuentan como citas verificadas del modelo
+    from telesesgo.htmlreport import _program_metrics
+    m = _program_metrics(conn, conn.execute("SELECT * FROM episodes WHERE id = 1").fetchone())
+    assert (m["verified"], m["quotes"]) == (0, 0)
+    n = conn.execute("SELECT count(*) FROM evidence WHERE dimension = 'lexicon'").fetchone()[0]
+    assert lexicon.scan_date(cfg, conn, "2026-11-12") == n          # rehacerlo no duplica
+
+
+def test_lexicon_pairs_are_symmetric():
+    from telesesgo import lexicon
+    import yaml
+    raw = yaml.safe_load(lexicon.DEFAULT_PATH.read_text(encoding="utf-8"))["terms"]
+    names = {t["term"] for t in raw}
+    for t in raw:
+        if t.get("pair"):
+            assert t["pair"] in names, f"{t['term']}: falta su par {t['pair']}"
+    assert len(lexicon.load()) == len(raw)
+
+
+def test_router_default_rpm_and_learned_limits_persist(env):
+    from datetime import datetime, timezone
+
+    from google.genai import errors
+
+    from telesesgo.quota import Limits, QuotaRouter, parse_rate_limit
+    cfg, conn = env
+    clock = FakeClock()
+    now = lambda: datetime(2026, 11, 27, 12, tzinfo=timezone.utc)
+    router = QuotaRouter({}, safety=1.0, default_rpm=2, clock=clock, sleep=clock.sleep, now=now)
+    router.seed_from_db(conn)
+    router.acquire(["m"]); router.acquire(["m"])
+    router.acquire(["m"])                                   # tercera en el mismo minuto: espera
+    assert 59 < sum(clock.slept) < 62
+
+    exc = errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota", "details": [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [
+            {"quotaId": "GenerateRequestsPerMinutePerProjectPerModel-FreeTier", "quotaValue": "1"}]},
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "3s"}]}})
+    info = parse_rate_limit(exc)
+    assert (info.metric, info.limit, info.daily) == ("rpm", 1, False)
+    router.rate_limited("m", info)
+    assert conn.execute("SELECT rpm FROM model_limits WHERE model = 'm'").fetchone()[0] == 1
+
+    tokens = errors.ClientError(429, {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota", "details": [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [
+            {"quotaId": "GenerateContentInputTokensPerModelPerMinute-FreeTier", "quotaValue": "250000"}]}]}})
+    assert parse_rate_limit(tokens).metric == "tpm"
+
+    # Nueva ejecución: el límite aprendido y la petición del último minuto se leen de la BD.
+    usage = SimpleNamespace(input_tokens=10, output_tokens=1)
+    db.log_usage(conn, None, "analyze", "m", usage, "STOP")
+    conn.execute("UPDATE llm_usage SET created_at = '2026-11-27 11:59:40'")
+    conn.commit()
+    clock2 = FakeClock()
+    fresh = QuotaRouter({}, safety=1.0, default_rpm=5, clock=clock2, sleep=clock2.sleep, now=now)
+    fresh.seed_from_db(conn)
+    status = {r["model"]: r for r in fresh.status(["m"])}
+    assert status["m"]["rpm"] == 1 and status["m"]["last_minute"] == 1
+    fresh.acquire(["m"])                                    # espera a que salga la de hace 20 s (~40 s)
+    assert 35 < sum(clock2.slept) < 45
+
+
+def test_deanonymize_handles_plural_and_lists(env):
+    from telesesgo.notes import aliases, deanonymize
+    cfg, conn = env
+    a = aliases(conn, "2026-11-12")
+    assert set(a.values()) == {"Programa A", "Programa B"}
+    text = ("Mientras los programas A y B se centran en X, el Programa A abre con Y. Programas B, A coinciden. "
+            "La edición B. Un programa a las 21h. Programa Z.")
+    out = deanonymize(text, conn, "2026-11-12")
+    assert "los programas P1 y P2 se centran" in out and "el P1 abre" in out and "Programas P2, P1 coinciden" in out
+    assert "La edición P2" in out and "programa a las 21h" in out and "Programa Z" in out  # lo demás no se toca
+
+
+def test_media_loaded_language_toward_a_bloc_sets_tone(env):
+    """Expresión cargada verificada del informativo hacia un bloque y tono 0/null hacia él → ±1, igual para todos."""
+    import copy
+    import json
+
+    from telesesgo.analyze import analyze_episodes
+    cfg, conn = env
+    _segment_all(cfg, conn, (1,))
+    data = copy.deepcopy(ANALYSIS)
+    data["actors"].append({"name": "Partido Popular", "kind": "partido", "affiliation": None, "bloc": "oposicion",
+                           "role": "mencionado", "speaks_on_air": False, "voice_lines": [], "mention_lines": [3],
+                           "tone_rationale": "r", "tone": 0})
+    data["tone_government"] = _dim(0)
+    data["tone_opposition"] = _dim(None)
+    data["loaded_language"] = [_loaded("cierra filas", 3, target="Partido Popular"),            # medio → oposición
+                               _loaded("Tiene que caer mucha gente", 2, target="Gobierno")]       # fuente: no cuenta
+    llm = FakeLlm()
+    llm.analysis = data
+    analyze_episodes(cfg, conn, llm, [1])
+    st = conn.execute("SELECT * FROM stories WHERE episode_id = 1 AND ord = 2").fetchone()
+    assert st["tone_opposition"] == -1 and st["tone_government"] == 0
+    assert any("lenguaje cargado del informativo" in n for n in json.loads(st["rule_notes"]))
+
+
+def test_model_that_cannot_serve_schema_is_skipped(monkeypatch):
+    from google.genai import errors
+
+    from telesesgo import llm as llm_mod
+    from telesesgo.config import LlmConfig
+    monkeypatch.setattr(llm_mod.time, "sleep", lambda s: None)
+    too_complex = errors.ClientError(400, {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message":
+        "The specified schema produces a constraint that has too many states for serving."}})
+    models = _FakeModels([too_complex, _resp('{"events": []}'), _resp('{"events": []}')])
+    llm = llm_mod.Llm(LlmConfig(model="gemma-4-31b-it", fallback_models=["gemini-3.1-flash-lite"]),
+                      SimpleNamespace(models=models))
+    for _ in range(2):
+        llm.structured(system="s", content=[{"type": "text", "text": "a"}], output=EventMatching)
+    assert [c["model"] for c in models.calls] == ["gemma-4-31b-it", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite"]

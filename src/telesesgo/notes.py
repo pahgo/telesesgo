@@ -18,7 +18,7 @@ from pathlib import Path
 
 from rapidfuzz import fuzz
 
-from . import db, prompts
+from . import context, db, prompts
 from .analyze import QUOTE_MATCH_THRESHOLD, _norm
 from .config import Config
 from .htmlreport import BALANCE_LABEL, FRAME_LABEL, _franja, _program_metrics
@@ -41,6 +41,45 @@ def _episodes(conn, date: str, franja: str) -> list[sqlite3.Row]:
     return [r for r in rows if _franja(r["aired_at"]) == franja]
 
 
+def aliases(conn, date: str) -> dict[int, str]:
+    """Etiqueta anónima por episodio del día («Programa A», «Programa B»…). Gemini solo ve estas etiquetas, para que
+    no aplique lo que crea saber de cada cadena; los nombres reales se ponen después en el texto."""
+    rows = conn.execute("SELECT id FROM episodes WHERE air_date = ? ORDER BY aired_at, id", (date,)).fetchall()
+    return {r["id"]: f"Programa {chr(ord('A') + i)}" for i, r in enumerate(rows)}
+
+
+# «Programa A», «programas B y C», «los programas A, B y D», «Programas D o F», «la edición C»…
+_ALIAS_LIST = r"[A-Z](?:\s*,\s*[A-Z])*(?:\s+(?:y|e|o|u|ni)\s+[A-Z])?"
+_ALIAS_RE = re.compile(rf"\b(?P<noun>[Pp]rogramas?|[Ee]dici(?:ón|on|ones)|[Ii]nformativos?)\s+(?P<list>{_ALIAS_LIST})\b")
+_LEFTOVER_RE = re.compile(r"\b(?:[Pp]rogramas?|[Ee]dici(?:ón|ones)|[Ii]nformativos?)\s+[A-Z]\b")
+
+
+def deanonymize(text: str, conn, date: str) -> str:
+    """Pone el nombre real de cada programa donde el modelo usó su etiqueta anónima, también en plural
+    («los programas D y F» → «los programas Antena 3 Noticias 2 y laSexta Noticias 20:00»)."""
+    names = {r["id"]: r["program"] for r in conn.execute("SELECT id, program FROM episodes WHERE air_date = ?", (date,))}
+    by_letter = {alias.rsplit(" ", 1)[1]: names.get(eid, alias) for eid, alias in aliases(conn, date).items()}
+
+    def repl(m: re.Match) -> str:
+        letters = re.findall(r"[A-Z]", m.group("list"))
+        if not all(letter in by_letter for letter in letters):
+            return m.group(0)
+        joiners = re.findall(r"\s*(,|\by\b|\be\b|\bo\b|\bu\b|\bni\b)\s*", m.group("list"))
+        out = [by_letter[letters[0]]]
+        for j, letter in zip(joiners, letters[1:]):
+            out.append(("," if j == "," else f" {j}") + " " + by_letter[letter])
+        named = "".join(out)
+        noun = m.group("noun")
+        # «Programa A» → el nombre; en plural, o con «edición»/«informativo», se conserva el sustantivo.
+        return named if len(letters) == 1 and noun.lower() == "programa" else f"{noun} {named}"
+
+    out = _ALIAS_RE.sub(repl, text)
+    if _LEFTOVER_RE.search(out):
+        log.warning("%s: quedan etiquetas anónimas sin traducir en las observaciones: %s", date,
+                    ", ".join(sorted(set(_LEFTOVER_RE.findall(out)))))
+    return out
+
+
 def _fmt(v, digits=2):
     return "–" if v is None else f"{v:+.{digits}f}" if isinstance(v, float) else str(v)
 
@@ -48,7 +87,7 @@ def _fmt(v, digits=2):
 def _quotes(conn, story_id: int) -> list[tuple[str, str]]:
     """(cita, quién): primero las del propio informativo."""
     rows = conn.execute(
-        "SELECT quote, speaker, voice FROM evidence WHERE story_id = ? AND verified = 1 ORDER BY voice = 'fuente', CASE dimension"
+        "SELECT quote, speaker, voice FROM evidence WHERE story_id = ? AND verified = 1 AND dimension != 'lexicon' ORDER BY voice = 'fuente', CASE dimension"
         " WHEN 'editorializing' THEN 0 WHEN 'loaded_language' THEN 1 WHEN 'tone_government' THEN 2"
         " WHEN 'tone_opposition' THEN 3 ELSE 4 END LIMIT ?", (story_id, MAX_QUOTES)).fetchall()
     out = []
@@ -69,14 +108,16 @@ def _selection_notes(row) -> str:
 def build_dossier(cfg: Config, conn: sqlite3.Connection, date: str, franja: str) -> tuple[str, list[str]]:
     """Devuelve (dossier en texto, citas permitidas)."""
     eps = _episodes(conn, date, franja)
+    alias = aliases(conn, date)
     allowed: list[str] = []
     out = [f"FECHA: {date}  ·  FRANJA: {franja}", "", "== MÉTRICAS POR PROGRAMA =="]
     for ep in eps:
         m = _program_metrics(conn, ep)
         voice = ", ".join(f"{k} {round(v or 0)} s" for k, v in m["voice"].items())
         out.append(
-            f"- {ep['channel']} — {ep['program']}: {round((m['dur'] or 0) / 60)} min, {m['n']} piezas "
-            f"({m['analysed']} puntuadas). Orientación media {_fmt(m['lean'])} (−izq/+der), tono Gobierno "
+            f"- {alias[ep['id']]}: {round((m['dur'] or 0) / 60)} min, {m['n']} piezas "
+            f"({m['analysed']} puntuadas). Orientación media {_fmt(m['lean'])} (−izq/+der; {m['lean_n']} piezas con "
+            f"confianza media o alta), tono Gobierno "
             f"{_fmt(m['gob'])}, tono oposición {_fmt(m['opo'])}, piezas con opinión propia {m['editorial']}. "
             f"Apertura: «{m['opening']}». Tiempo con voz propia: {voice}.")
 
@@ -86,14 +127,14 @@ def build_dossier(cfg: Config, conn: sqlite3.Connection, date: str, franja: str)
         out += ["", f"== OTRA FRANJA DEL MISMO DÍA ({other}), solo para comparar =="]
         for ep in other_eps:
             m = _program_metrics(conn, ep)
-            out.append(f"- {ep['program']}: tono Gobierno {_fmt(m['gob'])}, tono oposición {_fmt(m['opo'])}, "
+            out.append(f"- {alias[ep['id']]}: tono Gobierno {_fmt(m['gob'])}, tono oposición {_fmt(m['opo'])}, "
                        f"opinión propia {m['editorial']}, apertura «{m['opening']}».")
 
     ids = [e["id"] for e in eps]
     if not ids:
         return "\n".join(out), allowed
     marks = ",".join("?" * len(ids))
-    label = {e["id"]: e["program"] for e in eps}
+    label = {e["id"]: alias[e["id"]] for e in eps}
 
     out += ["", "== NOTICIAS COMUNES ENTRE PROGRAMAS DE ESTA FRANJA =="]
     events = conn.execute(
@@ -123,7 +164,7 @@ def build_dossier(cfg: Config, conn: sqlite3.Connection, date: str, franja: str)
             " OR abs(coalesce(ideological_lean, 0)) >= 1) ORDER BY editorializing DESC,"
             " abs(coalesce(tone_government, 0)) + abs(coalesce(tone_opposition, 0)) DESC LIMIT ?",
             (ep["id"], MAX_HIGHLIGHTS)).fetchall()
-        out.append(f"* {ep['program']}")
+        out.append(f"* {alias[ep['id']]}")
         for s in rows:
             qs = _quotes(conn, s["id"])
             allowed += [q for q, _ in qs]
@@ -172,7 +213,7 @@ def write_edition_notes(cfg: Config, conn: sqlite3.Connection, llm, date: str, f
     if not eps:
         return None
     dossier, allowed = build_dossier(cfg, conn, date, franja)
-    system = prompts.NOTES_SYSTEM.format(political_context=cfg.political_context)
+    system = prompts.NOTES_SYSTEM.format(political_context=context.get(cfg, conn, date, llm))
     notes, msg = llm.structured(system=system, content=[{"type": "text", "text": dossier}], output=EditionNotes,
                                 max_tokens=8000, stage="notes")
     db.log_usage(conn, None, "notes", msg.model, msg.usage, msg.stop_reason)
@@ -180,6 +221,7 @@ def write_edition_notes(cfg: Config, conn: sqlite3.Connection, llm, date: str, f
     transcripts = [_norm(" ".join(r[0] for r in conn.execute(
         "SELECT text FROM transcript_lines WHERE episode_id = ? ORDER BY idx", (e["id"],)))) for e in eps]
     text, bad = _verify_quotes(render(notes, franja, msg.model), allowed, transcripts)
+    text = deanonymize(text, conn, date)
     if bad:
         log.warning("%s %s: %d citas de las observaciones no se encuentran en la transcripción", date, franja, bad)
     path = notes_file(cfg, date, franja)

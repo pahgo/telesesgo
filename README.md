@@ -85,6 +85,9 @@ Netscape) y pon su ruta en `download.cookies_file`.
 ./scripts/telesesgo timings --date 2026-11-10   # cuánto ha tardado cada paso
 ./scripts/telesesgo run 2026-11-16 --rehacer    # volver a analizar (p. ej. tras cambiar prompts o modelo)
 ./scripts/telesesgo voces                       # biblioteca de voces conocidas
+./scripts/telesesgo contexto 2026-11-25         # contexto político de esa fecha (--rehacer para regenerarlo)
+./scripts/telesesgo cuota                       # peticiones de hoy y del último minuto por modelo, y sus límites
+./scripts/telesesgo lexico                      # repasar el detector de léxico (sin IA) y rehacer los informes
 ```
 
 ### Rendimiento
@@ -110,8 +113,14 @@ Al terminar `analyze` o `match`, se regenera `data/reports/<fecha>.html` (con un
 * una tabla por franja (mediodía y noche) con duración, orientación, tonos, piezas con opinión propia, noticia
   de apertura, tiempo de palabra por bloque y citas verificadas;
 * las noticias que comparten varias cadenas, ordenadas por divergencia, con la cita más significativa de cada una;
-* hallazgos calculados: mayores diferencias, temas que solo cubre un programa, opinión propia, lenguaje cargado
-  y piezas con fuentes desequilibradas (solo con citas verificadas);
+* **lenguaje cargado y opinión del informativo**: qué se considera lenguaje cargado (adjetivos valorativos,
+  metáforas, etiquetas políticas, verbos de atribución que juzgan, eufemismos) y qué es opinión del presentador o la
+  redacción, y qué no cuenta (lo que dicen las fuentes, la verificación con datos, la escaleta). Incluye un
+  resumen por programa, con recuentos por cada 10 minutos analizados y a qué bloque se dirigen las expresiones
+  negativas, y el detalle de cada expresión: quién la dice, tipo, por qué es cargada y una alternativa neutra.
+  Las expresiones cargadas de las fuentes aparecen aparte;
+* hallazgos calculados: mayores diferencias (con la duración relativa a la edición), temas que solo cubre un
+  programa y piezas con fuentes desequilibradas (solo con citas verificadas);
 * el detalle de cada programa. Al pasar el ratón por una puntuación se ve su justificación.
 
 **Observaciones por franja.** Al final de `run`, Gemini escribe unas observaciones para cada franja procesada
@@ -177,18 +186,48 @@ Los límites concretos de cada modelo están en el [panel de cuotas de AI Studio
 6. **Cruce entre cadenas**: las piezas de un mismo día se agrupan por acontecimiento (`events`,
    `v_event_comparison`), lo que permite comparar orden, duración, tono y encuadre de una misma noticia.
 
-`political_context` en `config.yaml` define quién es Gobierno, socio u oposición. **Revísalo**: de él
-dependen las clasificaciones. Al cambiar prompts o contexto, sube `llm.prompt_version`; las piezas con
-otra versión se reanalizan en el siguiente `analyze`.
+**Contexto político de cada fecha** (`src/telesesgo/context.py`, `wiki.py`). Quién es Gobierno, socio u oposición,
+los cargos de cada persona, los gobiernos autonómicos y la actualidad política no se mantienen a mano. Antes de segmentar
+la primera edición de una fecha, Gemini prepara una ficha factual vigente ese día. Va en todos los prompts de esa
+fecha, se guarda en la tabla `political_contexts` y en `data/context/<fecha>.md`, y aparece al final del informe con
+sus fuentes. Se pide sin adjetivos ni etiquetas ideológicas y sin nada sobre las cadenas. Orden de preferencia:
+
+1. **Wikipedia en su versión de esa fecha** (gratis, sin facturación). Gemini lee los comienzos anonimizados de los
+   informativos del día y propone qué artículos consultar (gobierno vigente, elecciones, partidos, casos). Siempre se
+   añaden «Presidente del Gobierno de España», «Elecciones generales de España de AAAA» y la tabla de presidentes
+   autonómicos de «Comunidad autónoma». Los artículos sobre medios se descartan. Cada uno se descarga tal como estaba
+   ese día, lo que sirve también para fechas pasadas, y Gemini redacta la ficha con ellos y con los titulares. Son 2
+   peticiones a Gemini por fecha (en `llm.stage_models.context` van primero modelos capaces) y unas 25 a la API
+   pública de Wikipedia. Las fuentes quedan como enlaces permanentes a la versión leída. Además, en código, ningún
+   partido del Gobierno o de sus apoyos puede figurar en la oposición.
+2. Gemini solo con los titulares del día y su conocimiento, si Wikipedia no responde.
+3. La ficha válida más reciente de los 21 días anteriores.
+4. `political_context` de `config.yaml`, que por lo demás solo sirve para añadir notas manuales a la ficha generada.
+
+La búsqueda de Google (`llm.political_context_search`) está desactivada porque requiere facturación: en el nivel
+gratuito da 429.
+
+`./scripts/telesesgo contexto FECHA` la muestra y `contexto FECHA --rehacer` la regenera (también `run --rehacer`). Con
+`llm.auto_political_context: false` se usa `political_context` tal cual. Al cambiar prompts, sube
+`llm.prompt_version`; las piezas con otra versión se reanalizan en el siguiente `analyze`.
 
 ### Coste
 
 `telesesgo status` muestra los tokens por etapa (tabla `llm_usage`, con lecturas y escrituras de caché). Un
-telediario de 35-50 min son unos 15-25k tokens de transcripción. El análisis cachea el índice común del
-episodio y reduce cada petición a una pieza y sus líneas vecinas; si la caché no está disponible, envía ese
-índice junto a la pieza. Las citas y la puntuación se limitan a las líneas de la pieza. El pipeline analiza
-cada edición al terminar su transcripción, en paralelo con las demás;
-`llm.max_concurrency` limita las peticiones globales. La cola ordenada por precio y `effort: medium`
+telediario de 35-50 min son unos 15-25k tokens de transcripción.
+
+**Análisis por lotes (v7).** `run` segmenta cada edición en cuanto se transcribe, cruza la misma noticia entre
+cadenas cuando todas están segmentadas y después analiza: las versiones de un mismo acontecimiento van juntas en una
+petición (anonimizadas como P1, P2…, con el mismo modelo para todas) y el resto en grupos de piezas seguidas de cada
+edición (`llm.batch_max_pieces`, `llm.batch_max_lines`). Si el modelo se deja una pieza o el lote falla, esas piezas se
+repiten una a una. Se pasa de una petición por pieza (~120 al día) a unas 25. A cambio, el análisis ya no empieza hasta
+que se ha transcrito la última edición.
+
+**Control de RPM.** `quota.py` reparte las peticiones entre modelos según sus cuotas (RPM y TPM en una ventana de 60 s,
+RPD por día del Pacífico). Los modelos sin RPM conocido van a `llm.default_rpm` hasta que un 429 diga su límite real,
+que se guarda en la tabla `model_limits` para las siguientes ejecuciones; al arrancar se cuentan también las peticiones
+del último minuto. `./scripts/telesesgo cuota` lo muestra sin llamar a Gemini. `llm.max_concurrency` limita las peticiones
+simultáneas. La cola ordenada por precio y `effort: medium`
 buscan reducir coste y presión de cuota; valida la calidad con una muestra codificada a mano. Al cambiar
 de modelo o prompt, sube `llm.prompt_version` para no mezclar resultados.
 
@@ -208,6 +247,38 @@ tener coste de almacenamiento por hora; se elimina al terminar para limitarlo. L
 un 50% de descuento en tokens no cacheados, pero es asíncrona (hasta 24 h) y no está integrada porque
 alteraría cuándo están disponibles los informes.
 
+## Imparcialidad: qué hace la herramienta para no presuponer sesgos
+
+La pregunta es si hay diferencias en cómo se cuentan las noticias, no confirmar que cada cadena tiene el sesgo que se le
+supone. Por eso:
+
+* **Análisis ciego.** Ni la segmentación, ni el análisis por pieza, ni el cruce reciben el nombre de la cadena o del
+  programa. El cruce y las observaciones usan etiquetas anónimas (`P1`, «Programa A») y los nombres reales se ponen
+  después. El contexto político que genera Gemini excluye expresamente las cadenas (propiedad, grupo, si son públicas o
+  privadas, línea editorial), y cada prompt recuerda que no debe presuponer que ninguna tenga orientación política.
+  El ocultamiento no es total: las despedidas de los reporteros o el nombre del presentador pueden delatar la
+  cadena. Por eso el prompt prohíbe expresamente usar lo que el modelo crea saber de ella. Antes de v6 había
+  justificaciones como «marco habitual en la línea editorial de la cadena».
+* **Presunción de profesionalidad.** Todas las dimensiones parten de 0 y solo se apartan con evidencia de la pieza.
+* **Hechos frente a tratamiento.** Una noticia desfavorable contada con neutralidad puntúa 0 en tono.
+* **La escaleta es una decisión editorial.** La apertura, el orden, la duración y los temas elegidos no puntúan
+  orientación ni tono. El informe los muestra como decisiones de escaleta, con la duración relativa a cada edición.
+* **Prueba de simetría.** Antes de señalar lenguaje cargado, opinión o un tono distinto de 0, el modelo debe
+  comprobar si haría lo mismo con la expresión equivalente aplicada al bloque contrario.
+* **Orientación prudente.** Solo cuenta si la voz del informativo adopta los marcos de un lado. Las medias excluyen
+  las piezas con confianza baja y muestran cuántas piezas promedian.
+* **Fuentes.** Una pieza solo es «desequilibrada» si hay una controversia real. Lo que dicen las fuentes nunca se
+  atribuye al medio.
+* **Reglas de evidencia en código**, iguales para todas las cadenas: sin ninguna cita verificada, una puntuación distinta
+  de 0 pasa a 0; la orientación necesita una cita verificada de la voz del informativo; un ±2 de tono con solo citas de
+  fuentes se queda en ±1; la opinión propia necesita una cita verificada del informativo, y el lenguaje cargado sin
+  alternativa neutra se descarta. Las correcciones quedan en `stories.rule_notes`. El esquema pide además las citas y la
+  justificación antes que la puntuación.
+* **Detector de léxico (en pruebas).** `src/telesesgo/lexicon.yaml` es una lista de expresiones cargadas en pares
+  simétricos que el código busca, sin IA, en todas las piezas, anotando quién las dice. Sale en el informe junto a lo
+  que señala Gemini, para contrastar; no puntúa.
+* **Colores neutros.** La escala va del marrón al verde azulado: el rojo y el azul evocan al PSOE y al PP.
+
 ## Limitaciones metodológicas
 
 * Las puntuaciones del LLM son un instrumento de medida, no un dato. Antes de sacar conclusiones,
@@ -223,6 +294,13 @@ alteraría cuándo están disponibles los informes.
   es más fiable.
 * En campaña electoral el reparto de tiempos en los medios públicos está regulado (LOREG). Tenlo en
   cuenta al comparar RTVE con las cadenas privadas.
+* El propio modelo puede tener sesgos. Las reglas de simetría los reducen, pero no los eliminan. Para medirlos,
+  analiza la misma pieza con los partidos intercambiados, o repite el análisis varias veces y mira la dispersión.
+  Una diferencia de 1 punto en una pieza suele estar dentro de ese ruido.
+* Con `analyze_non_political: false`, el modelo decide qué piezas son políticas, y solo esas se puntúan. Los
+  programas con más sucesos o sociedad tienen menos piezas puntuadas: compara el «n» de cada media.
+* El eje izquierda-derecha simplifica. Muchos asuntos (territorial, internacional, institucional) no encajan en él,
+  y Gobierno-oposición no equivale a izquierda-derecha (p. ej., gobiernos autonómicos del PP).
 
 ## Consultas útiles (SQLite)
 

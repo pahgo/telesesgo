@@ -1,0 +1,201 @@
+# Léxico de expresiones cargadas: lo detecta el código (lexicon.py), sin IA y con el mismo criterio en todas las
+# cadenas. Está en pruebas: sirve para contrastar con el lenguaje cargado que señala Gemini, no lo sustituye.
+#
+# Cada entrada:
+#   term:         nombre que se muestra
+#   patterns:     variantes a buscar (sin distinguir mayúsculas ni tildes). «*» = cualquier final de palabra
+#                 (ultraderech* encuentra ultraderecha, ultraderechista, ultraderechistas).
+#   kind:         adjetivo_valorativo | metafora_hiperbole | etiqueta_politica | verbo_atribucion | eufemismo | otro
+#   connotation:  negativa | positiva
+#   alternative:  formulación neutra
+#   pair:         (opcional) la expresión simétrica del otro lado. Mantén los pares completos: si añades una
+#                 etiqueta para un bloque, añade la equivalente para el otro.
+#
+# Ojo: el léxico no sabe de contexto. Una expresión dentro de una cita de una fuente no es del informativo: por eso
+# cada aparición lleva quién habla (diarización) y el informe separa las del medio de las de las fuentes.
+
+terms:
+  # --- Etiquetas políticas, en pares simétricos ---------------------------------------------------------------
+  - term: ultraderecha
+    patterns: ["ultraderech*", "ultra derech*"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: el nombre del partido (p. ej. «Vox»)
+    pair: ultraizquierda
+  - term: ultraizquierda
+    patterns: ["ultraizquierd*", "ultra izquierd*"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: el nombre del partido
+    pair: ultraderecha
+  - term: extrema derecha
+    patterns: ["extrema derecha", "derecha extrema"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: el nombre del partido
+    pair: extrema izquierda
+  - term: extrema izquierda
+    patterns: ["extrema izquierda", "izquierda extrema"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: el nombre del partido
+    pair: extrema derecha
+  - term: facha
+    patterns: ["facha", "fachas", "fachosfera", "trifachito"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: el nombre del partido o de la persona
+    pair: socialcomunista
+  - term: socialcomunista
+    patterns: ["socialcomunis*", "rojos", "comunistas bolivarianos"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: Gobierno de coalición / el nombre del partido
+    pair: facha
+  - term: sanchismo
+    patterns: ["sanchismo", "sanchista", "sanchistas"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: el Gobierno / el PSOE
+    pair: ayusismo / feijooísmo
+  - term: ayusismo / feijooísmo
+    patterns: ["ayusismo", "ayusista", "ayusistas", "feijooismo", "abascalismo"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: el PP / el Gobierno de la Comunidad de Madrid / Vox
+    pair: sanchismo
+  - term: golpista
+    patterns: ["golpista", "golpistas"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: condenado por sedición / dirigente independentista
+  - term: filoetarra
+    patterns: ["filoetarra*", "bilduetarra*", "proetarra*"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: EH Bildu
+  - term: separatista
+    patterns: ["separatista", "separatistas", "separatismo"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: independentista
+  - term: radicales
+    patterns: ["radicales"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: el nombre del grupo o partido
+  - term: régimen (referido a un Gobierno democrático)
+    patterns: ["regimen sanchista", "regimen de sanchez", "regimen del 78"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: el Gobierno / el sistema constitucional
+
+  # --- Personas migrantes ------------------------------------------------------------------------------------
+  - term: ilegales (personas)
+    patterns: ["inmigrantes ilegales", "inmigracion ilegal", "los ilegales"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: en situación irregular
+  - term: menas
+    patterns: ["menas", "mena"]
+    kind: etiqueta_politica
+    connotation: negativa
+    alternative: menores migrantes no acompañados
+  - term: invasión / avalancha (migratoria)
+    patterns: ["invasion migratoria", "avalancha de inmigrantes", "avalancha migratoria", "oleada de inmigrantes"]
+    kind: metafora_hiperbole
+    connotation: negativa
+    alternative: llegada de personas migrantes (con la cifra)
+
+  # --- Verbos de atribución que juzgan -----------------------------------------------------------------------
+  - term: arremete / carga contra
+    patterns: ["arremete*", "arremetio", "carga contra", "cargan contra", "cargo contra"]
+    kind: verbo_atribucion
+    connotation: negativa
+    alternative: critica
+  - term: se jacta / presume
+    patterns: ["se jacta", "se jactan", "presume de", "presumen de", "saca pecho"]
+    kind: verbo_atribucion
+    connotation: negativa
+    alternative: destaca / afirma
+  - term: confiesa / admite
+    patterns: ["confiesa", "confiesan", "admite que", "admiten que"]
+    kind: verbo_atribucion
+    connotation: negativa
+    alternative: dice / reconoce
+  - term: se escuda
+    patterns: ["se escuda", "se escudan", "se escudo"]
+    kind: verbo_atribucion
+    connotation: negativa
+    alternative: alega / argumenta
+  - term: despotrica / estalla
+    patterns: ["despotrica*", "estalla contra", "estallo contra"]
+    kind: verbo_atribucion
+    connotation: negativa
+    alternative: critica con dureza
+  - term: zanja / pone orden
+    patterns: ["zanja la polemica", "pone orden", "da un golpe en la mesa"]
+    kind: verbo_atribucion
+    connotation: positiva
+    alternative: responde / anuncia
+
+  # --- Metáforas e hipérboles --------------------------------------------------------------------------------
+  - term: terremoto político
+    patterns: ["terremoto politico", "seismo politico", "tsunami politico"]
+    kind: metafora_hiperbole
+    connotation: negativa
+    alternative: cambio importante / crisis
+  - term: debacle / batacazo
+    patterns: ["debacle", "batacazo", "se hunde en", "se desploma en"]
+    kind: metafora_hiperbole
+    connotation: negativa
+    alternative: pierde / baja (con la cifra)
+  - term: arrasa / barre
+    patterns: ["arrasa", "arrasan", "barre en", "paliza electoral"]
+    kind: metafora_hiperbole
+    connotation: positiva
+    alternative: gana ampliamente (con la cifra)
+  - term: hachazo / sablazo fiscal
+    patterns: ["hachazo fiscal", "sablazo", "infierno fiscal", "atraco fiscal"]
+    kind: metafora_hiperbole
+    connotation: negativa
+    alternative: subida de impuestos (con la cifra)
+  - term: asalto a las instituciones
+    patterns: ["asalto a las instituciones", "asalto al poder judicial", "asalto a la justicia", "colonizar las instituciones", "colonizacion de las instituciones"]
+    kind: metafora_hiperbole
+    connotation: negativa
+    alternative: nombramientos / reforma (concretar)
+  - term: lawfare
+    patterns: ["lawfare", "guerra judicial", "cacería judicial", "caceria judicial"]
+    kind: metafora_hiperbole
+    connotation: negativa
+    alternative: causa judicial / investigación
+
+  # --- Adjetivos valorativos ---------------------------------------------------------------------------------
+  - term: vergonzoso / bochornoso
+    patterns: ["vergonzoso", "vergonzosa", "bochornoso", "bochornosa", "lamentable", "indignante", "esperpento", "esperpentico", "esperpentica"]
+    kind: adjetivo_valorativo
+    connotation: negativa
+    alternative: describir el hecho sin calificarlo
+  - term: escándalo
+    patterns: ["escandalo", "escandaloso", "escandalosa"]
+    kind: adjetivo_valorativo
+    connotation: negativa
+    alternative: caso / polémica (atribuida)
+  - term: histórico / ejemplar
+    patterns: ["acuerdo historico", "dia historico", "gestion ejemplar", "brillante gestion", "magnifico"]
+    kind: adjetivo_valorativo
+    connotation: positiva
+    alternative: describir el hecho sin calificarlo
+
+  # --- Eufemismos --------------------------------------------------------------------------------------------
+  - term: ajuste / reajuste (por recorte)
+    patterns: ["ajustes presupuestarios", "reajuste de plantilla", "reestructuracion de plantilla"]
+    kind: eufemismo
+    connotation: positiva
+    alternative: recorte / despidos (con la cifra)
+  - term: rechazo en frontera
+    patterns: ["rechazo en frontera"]
+    kind: eufemismo
+    connotation: positiva
+    alternative: devolución inmediata en la frontera

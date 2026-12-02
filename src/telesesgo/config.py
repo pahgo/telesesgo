@@ -92,10 +92,17 @@ class LlmConfig(BaseModel):
     # Cuotas por modelo. El router elige el primer modelo con margen y espera lo justo si no hay ninguno.
     limits: dict[str, ModelLimits] = Field(default_factory=dict)
     quota_safety: float = 0.9     # usar como máximo este porcentaje de cada cuota
+    # Peticiones por minuto de los modelos sin RPM configurado ni aprendido (los 429 lo corrigen). None = sin tope.
+    default_rpm: int | None = 5
     max_quota_wait_s: int = 3600  # espera máxima de una petición a que haya cuota
     # Caché explícita del contexto común de cada episodio. En el nivel gratuito no existe (cuota 0).
     context_cache: bool = True
-    max_workers: int = 2          # piezas de un mismo episodio analizadas en paralelo
+    max_workers: int = 2          # peticiones de análisis en paralelo
+    # Análisis por lotes: varias piezas por petición. Primero, la misma noticia en distintos programas (el cruce se
+    # hace antes del análisis); el resto, piezas seguidas de una misma edición. batch_max_pieces: 1 = una por pieza.
+    batch_by_event: bool = True
+    batch_max_pieces: int = 3
+    batch_max_lines: int = 300    # líneas de transcripción por petición, como máximo (con 3 vecinas por lado)
     max_concurrency: int = 2      # tope global de peticiones simultáneas a la API (la segmentación pasa delante)
     max_retries: int = 6          # reintentos ante 429 (cuota) y errores 5xx
     timeout_s: int = 300           # sin respuesta en este tiempo = reintento (y, si se repite, reserva)
@@ -103,7 +110,19 @@ class LlmConfig(BaseModel):
     analyze_non_political: bool = True
     # Observaciones automáticas por franja (data/notes/<fecha>-mediodia.md / -noche.md) al final de `run`.
     write_notes: bool = True
+    # Contexto político de cada fecha generado por Gemini (context.py). False: se usa `political_context` tal cual.
+    auto_political_context: bool = True
+    # Buscar en Google lo vigente en la fecha de emisión. Requiere facturación (en el nivel gratuito da 429).
+    political_context_search: bool = False
+    # Leer Wikipedia en su versión de la fecha de emisión (gratis; 2 peticiones a Gemini por fecha).
+    political_context_wikipedia: bool = True
     prompt_version: str = "v5"
+
+
+class LexiconConfig(BaseModel):
+    """Detector de lenguaje cargado por léxico (sin IA, igual para todas las cadenas). En pruebas."""
+    enabled: bool = True
+    path: Path | None = None      # None = src/telesesgo/lexicon.yaml
 
 
 class Config(BaseModel):
@@ -116,6 +135,9 @@ class Config(BaseModel):
     download: DownloadConfig = Field(default_factory=DownloadConfig)
     stt: SttConfig = Field(default_factory=SttConfig)
     llm: LlmConfig = Field(default_factory=LlmConfig)
+    lexicon: LexiconConfig = Field(default_factory=LexiconConfig)
+    # Con llm.auto_political_context, notas manuales opcionales que se añaden al contexto generado (y respaldo si
+    # Gemini no puede generarlo). Sin él, el contexto completo.
     political_context: str = ""
 
     @property
@@ -142,6 +164,8 @@ def load_config(path: str | Path = "config.yaml") -> Config:
         cfg.data_dir = base / cfg.data_dir
     if not cfg.db_path.is_absolute():
         cfg.db_path = base / cfg.db_path
+    if cfg.lexicon.path and not cfg.lexicon.path.is_absolute():
+        cfg.lexicon.path = base / cfg.lexicon.path
     if cfg.download.cookies_file and not Path(cfg.download.cookies_file).is_absolute():
         cfg.download.cookies_file = str(base / cfg.download.cookies_file)
     for d in (cfg.data_dir, cfg.audio_dir, cfg.transcript_dir):

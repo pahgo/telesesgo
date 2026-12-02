@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sqlite3
@@ -178,18 +179,44 @@ def _llm(cfg):
 
 
 def cmd_analyze(cfg, conn, args):
-    from .analyze import analyze_episode, segment_episode
+    """Segmenta lo transcrito, cruza la misma noticia entre cadenas y analiza por lotes (como `run`)."""
+    from .analyze import analyze_episodes, match_events, segment_episode
     llm = _llm(cfg)
     for ep in _pending(conn, "transcribed", args.id):
         _step(conn, ep, "segment", lambda: segment_episode(cfg, conn, llm, ep))
     statuses = ["segmented"] + (["analyzed"] if args.force else [])
-    dates: set[str] = set()
+    by_date: dict[str, list[int]] = {}
     for st in statuses:
         for ep in _pending(conn, st, args.id):
-            ep = conn.execute("SELECT * FROM episodes WHERE id = ?", (ep["id"],)).fetchone()
-            if _step(conn, ep, "analyze", lambda: analyze_episode(cfg, conn, llm, ep, force=args.force)):
-                dates.add(ep["air_date"])
-    write_reports(cfg, conn, sorted(dates))
+            by_date.setdefault(ep["air_date"], []).append(ep["id"])
+    for d, ids in sorted(by_date.items()):
+        programs = conn.execute("SELECT count(DISTINCT program) FROM episodes WHERE air_date = ?"
+                                " AND status IN ('segmented', 'analyzed')", (d,)).fetchone()[0]
+        if programs >= 2 and cfg.llm.batch_by_event:
+            started, t0, ok = _now(), time.monotonic(), False
+            try:
+                match_events(cfg, conn, llm, d)
+                ok = True
+            except Exception:
+                log.exception("Fallo al cruzar %s (se analiza cada edición por separado)", d)
+            db.log_timing(conn, "match", time.monotonic() - t0, ok, air_date=d, started_at=started)
+        started, t0 = _now(), time.monotonic()
+        try:
+            analyze_episodes(cfg, conn, llm, ids, force=args.force)
+        except Exception:
+            log.exception("Fallo al analizar %s", d)
+        db.log_timing(conn, "analyze", time.monotonic() - t0, True, air_date=d, started_at=started)
+    write_reports(cfg, conn, sorted(by_date))
+
+
+def cmd_lexico(cfg, conn, args):
+    """Vuelve a pasar el detector de léxico (sin IA) por las piezas ya segmentadas y rehace los informes."""
+    from . import lexicon
+    dates = args.date or [r[0] for r in conn.execute(
+        "SELECT DISTINCT e.air_date FROM episodes e JOIN stories s ON s.episode_id = e.id ORDER BY 1")]
+    for d in dates:
+        print(f"{d}: {lexicon.scan_date(cfg, conn, d)} apariciones del léxico")
+    write_reports(cfg, conn, dates)
 
 
 def cmd_match(cfg, conn, args):
@@ -268,6 +295,30 @@ def cmd_notes(cfg, conn, args):
         return 2
     write_notes_for(cfg, conn, _llm(cfg), day.isoformat(), editions, Progress())
     write_reports(cfg, conn, [day.isoformat()])
+    return 0
+
+
+def cmd_contexto(cfg, conn, args):
+    """Muestra (o regenera con --rehacer) el contexto político de una fecha."""
+    from . import context
+    from .pipeline import parse_date
+    try:
+        day = parse_date(args.fecha).isoformat()
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    row = context.info(conn, day)
+    if row is None or args.rehacer:
+        context.get(cfg, conn, day, _llm(cfg), refresh=True)
+        row = context.info(conn, day)
+    if row is None:
+        print("No se pudo generar el contexto político (ver el log).", file=sys.stderr)
+        return 1
+    print(f"{context.METHOD_LABEL.get(row['method'], row['method'])} · {row['model']} · {row['created_at']}\n")
+    print(row["text"])
+    for s in json.loads(row["sources_json"] or "[]"):
+        print(f"  - {s['title']}: {s['url']}")
+    print(f"\nGuardado en {context.context_file(cfg, day)}")
     return 0
 
 
@@ -362,6 +413,23 @@ def cmd_llm_check(cfg, conn, args):
     return 0
 
 
+def cmd_cuota(cfg, conn, args):
+    """Cuota de cada modelo hoy (día del Pacífico) y en el último minuto, sin llamar a Gemini."""
+    from .quota import Limits, QuotaRouter, seconds_to_reset
+    c = cfg.llm
+    models = list(dict.fromkeys([c.model, *c.fallback_models, *(m for ms in c.stage_models.values() for m in ms)]))
+    router = QuotaRouter({m: Limits(**lim.model_dump()) for m, lim in c.limits.items()},
+                         safety=c.quota_safety, default_rpm=c.default_rpm)
+    router.seed_from_db(conn)
+    print(f"{'modelo':<26} {'RPM':>4} {'(origen)':<14} {'último min':>10} {'TPM':>8} {'hoy':>5} {'RPD':>5}  estado")
+    for r in router.status(models):
+        print(f"{r['model']:<26} {r['rpm'] or '–':>4} {r['rpm_source']:<14} {r['last_minute']:>10} {r['tpm'] or '–':>8}"
+              f" {r['today']:>5} {r['rpd'] or '?':>5}  {r['state']}")
+    print(f"\nLas cuotas diarias se reinician en {seconds_to_reset() / 3600:.1f} h (medianoche del Pacífico). "
+          f"Tope usado: {round(100 * c.quota_safety)} % de cada cuota.")
+    return 0
+
+
 def cmd_status(cfg, conn, args):
     rows = conn.execute(
         "SELECT id, air_date, source_key, status, round(duration_s/60) AS min, substr(coalesce(error,''),1,60) AS err,"
@@ -443,6 +511,10 @@ def main(argv=None):
     s.add_argument("fecha", nargs="?", help="AAAA-MM-DD (por defecto: ayer)")
     s.add_argument("edicion", nargs="?", help="mañana, noche o día (por defecto: las dos franjas)")
     s.set_defaults(fn=cmd_notes)
+    s = sub.add_parser("contexto", help="contexto político de una fecha generado por Gemini: telesesgo contexto [FECHA]")
+    s.add_argument("fecha", nargs="?", help="AAAA-MM-DD (por defecto: ayer)")
+    s.add_argument("--rehacer", action="store_true", help="volver a generarlo")
+    s.set_defaults(fn=cmd_contexto)
     s = sub.add_parser("voces", help="biblioteca de voces conocidas (presentadores, políticos...)")
     s.add_argument("--episodio", type=int, help="ver los hablantes identificados en un episodio")
     s.add_argument("--renombrar", nargs=2, metavar=("ACTUAL", "NUEVO"), help="corregir el nombre de una voz")
@@ -452,6 +524,11 @@ def main(argv=None):
     s.set_defaults(fn=cmd_hf_check)
     s = sub.add_parser("llm-check", help="comprobar la clave de Gemini y los modelos disponibles")
     s.set_defaults(fn=cmd_llm_check)
+    s = sub.add_parser("lexico", help="detector de lenguaje cargado por léxico, sin IA (en pruebas)")
+    s.add_argument("--date", nargs="*", help="YYYY-MM-DD (por defecto, todas las fechas)")
+    s.set_defaults(fn=cmd_lexico)
+    s = sub.add_parser("cuota", help="peticiones gastadas hoy y en el último minuto por modelo, y su límite")
+    s.set_defaults(fn=cmd_cuota)
     s = sub.add_parser("status", help="estado de los episodios")
     s.add_argument("--limit", type=int, default=20)
     s.set_defaults(fn=cmd_status)

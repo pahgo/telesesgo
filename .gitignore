@@ -1,5 +1,7 @@
 data/*
 !data/reports/
+!data/mini-pcs.json
+!data/mini-pcs.schema.json
 data/reports/*
 !data/reports/*.html
 .env

@@ -103,8 +103,11 @@ llm:
   model: gemini-3.1-flash-lite
   fallback_models: [gemini-3.5-flash-lite, gemini-3.6-flash, gemini-3.8-flash, gemini-3.7-flash, gemini-3.5-flash,
                     gemini-4-hydrogen, gemma-4-26b-a4b-it, gemma-4-31b-it]
-  # Modelos distintos por etapa (segment, analyze, match, notes), si hace falta:
-  # stage_models:
+  # Modelos distintos por etapa (context, segment, analyze, match, notes). El contexto político son 2 peticiones por
+  # fecha y de él depende toda la clasificación Gobierno/oposición: mejor un modelo capaz (el lite confunde socios
+  # con oposición).
+  stage_models:
+    context: [gemini-3.8-flash, gemini-3.6-flash, gemini-3.5-flash, gemini-3.1-flash-lite]
   #   segment: [gemini-3.8-flash, gemini-3.6-flash, gemini-3.1-flash-lite]
   effort: medium              # low|medium|high|xhigh: profundidad de razonamiento
   # Razonamiento por etapa; menos razonamiento = respuestas más rápidas y menos tokens de salida.
@@ -116,10 +119,19 @@ llm:
     gemini-3.6-flash: {rpd: 20}
     gemini-3.8-flash: {rpd: 20}
   quota_safety: 0.9           # no pasar del 90 % de cada cuota
+  # Control de RPM: los modelos sin RPM en `limits` van a este ritmo hasta que un 429 diga su límite real, que se
+  # guarda en la BD (tabla model_limits) para las próximas ejecuciones. `./scripts/telesesgo cuota` muestra el estado.
+  default_rpm: 5
   # Caché explícita del índice de cada episodio: no existe en el nivel gratuito (cuota 0). Ponlo a true con
   # facturación activada.
   context_cache: false
-  max_workers: 2              # piezas de un episodio analizadas en paralelo
+  max_workers: 2              # peticiones de análisis en paralelo
+  # Análisis por lotes. El cruce entre cadenas se hace antes del análisis y la misma noticia de varias cadenas va en
+  # una sola petición (mismo modelo para todas las versiones); el resto, en grupos de piezas seguidas de cada edición.
+  # Con ~20 piezas políticas por edición: de ~120 peticiones al día a ~25. batch_max_pieces: 1 = una petición por pieza.
+  batch_by_event: true
+  batch_max_pieces: 3          # con 6 el modelo razonaba la mitad por pieza y las notas se aplanaban (30/11)
+  batch_max_lines: 300        # líneas de transcripción por petición, como máximo
   max_concurrency: 4          # peticiones simultáneas en total; la segmentación pasa delante del análisis
   max_retries: 6              # reintentos ante 429 (cuota) o 5xx
   # false: solo las piezas políticas reciben análisis detallado (cultura, sucesos, etc. quedan sin puntuar).
@@ -127,14 +139,26 @@ llm:
   analyze_non_political: false
   # Observaciones de Gemini por franja (data/notes/<fecha>-mediodia.md / -noche.md) al final de `run`.
   write_notes: true
-  prompt_version: v5          # v5: salida compacta y caché de contexto por episodio
+  # Contexto político de cada fecha generado por Gemini (ver political_context abajo), a partir de Wikipedia en su
+  # versión de esa fecha y de los titulares del día. La búsqueda de Google necesita facturación: desactivada.
+  auto_political_context: true
+  political_context_wikipedia: true
+  political_context_search: false
+  prompt_version: v8          # v8: más sensibilidad al tratamiento (lenguaje cargado → tono), lotes de 3
+                              # v7: análisis por lotes, evidencia antes que la nota, is_political más estricto
+                              # v6: análisis ciego (sin cadena), reglas de imparcialidad, tipos de lenguaje cargado y opinión
 
-# Contexto político que se inyecta en los prompts. REVÍSALO: la clasificación
-# Gobierno/oposición depende de él y cambia con el tiempo.
-political_context: |
-  Fecha de referencia: noviembre de 2026.
-  Gobierno de España: coalición PSOE + Sumar, presidido por Pedro Sánchez (PSOE).
-  Socios parlamentarios habituales del Gobierno: ERC, Junts, PNV, EH Bildu, BNG, Podemos, Coalición Canaria.
-  Oposición principal: PP (Alberto Núñez Feijóo) y Vox (Santiago Abascal).
-  Gobiernos autonómicos: clasifícalos según el partido que gobierna cada comunidad.
-  RTVE es la corporación pública estatal; Antena 3 y laSexta pertenecen al grupo privado Atresmedia.
+# Detector de lenguaje cargado por léxico, sin IA (en pruebas): busca las expresiones de src/telesesgo/lexicon.yaml en
+# todas las piezas y anota quién las dice. Sale en el informe junto al lenguaje cargado que señala Gemini.
+# `./scripts/telesesgo lexico` lo vuelve a pasar por todo lo ya segmentado sin gastar cuota.
+lexicon:
+  enabled: true
+  path: null                  # null = src/telesesgo/lexicon.yaml
+
+# Contexto político: lo genera Gemini para cada fecha de emisión con los artículos de Wikipedia tal como estaban ese
+# día y los titulares de los informativos (llm.auto_political_context). Se guarda en data/context/<fecha>.md y se ve con
+# `./scripts/telesesgo contexto FECHA`. Aquí solo hacen falta, si acaso, notas manuales que se añaden al generado
+# (y que se usan solas si Gemini no puede generarlo).
+# No pongas nada sobre las cadenas (propiedad, grupo, si son públicas o privadas, su línea editorial): el análisis es
+# ciego y ese dato solo sirve para que el modelo aplique prejuicios.
+political_context: ""

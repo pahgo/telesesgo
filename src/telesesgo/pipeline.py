@@ -4,9 +4,11 @@ Orden y solapes:
   1. Busca las ediciones del día en cada fuente.
   2. Descarga en paralelo (a una carpeta temporal del disco local) y la GPU transcribe cada episodio
      en cuanto termina su descarga.
-  3. En cuanto un episodio está transcrito, Gemini lo segmenta y analiza en otro hilo, mientras la
-     GPU sigue con el siguiente.
-  4. Cruza la misma noticia entre cadenas y genera el informe HTML.
+  3. En cuanto un episodio está transcrito, Gemini lo segmenta en otro hilo, mientras la GPU sigue con
+     el siguiente.
+  4. Cruza la misma noticia entre cadenas (con todas las ediciones segmentadas).
+  5. Analiza por lotes: la misma noticia de todas las cadenas en una petición y el resto en grupos de
+     piezas seguidas de cada edición. Después, observaciones e informe HTML.
 """
 
 from __future__ import annotations
@@ -122,8 +124,8 @@ def _row(conn, ep_id):
 
 
 def _llm_episode(cfg: Config, llm, ep_id: int, p: Progress) -> None:
-    """Segmenta y analiza un episodio en su propio hilo (con su propia conexión SQLite)."""
-    from .analyze import analyze_episode, needs_analysis, segment_episode
+    """Segmenta un episodio en su propio hilo (con su propia conexión SQLite). El análisis va después del cruce."""
+    from .analyze import needs_analysis, segment_episode
     from .cli import _step
 
     conn = db.connect(cfg.db_path)
@@ -131,30 +133,25 @@ def _llm_episode(cfg: Config, llm, ep_id: int, p: Progress) -> None:
         ep = _row(conn, ep_id)
         name = _name(ep)
         if ep["status"] == "transcribed":
+            if cfg.llm.auto_political_context:
+                from . import context
+                if context.info(conn, ep["air_date"]) is None:
+                    context.get(cfg, conn, ep["air_date"], llm)
+                    row = context.info(conn, ep["air_date"])
+                    if row is None:
+                        p.warn("Contexto político: no se pudo generar (se usa una ficha anterior o la de config.yaml)")
+                    else:
+                        (p.ok if row["method"] == "busqueda" else p.warn)(
+                            f"Contexto político: {context.METHOD_LABEL.get(row['method'], row['method'])}"
+                            f" → {context.context_file(cfg, ep['air_date'])}")
             p.say(f"Gemini segmenta {name}…")
             if not _step(conn, ep, "segment", lambda: segment_episode(cfg, conn, llm, ep)):
                 p.fail(f"Segmentación de {name}{_hint(_row(conn, ep_id)['error'])}")
                 return
         ep = _row(conn, ep_id)
-        if ep["status"] != "segmented":
-            return
-        rows = conn.execute("SELECT * FROM stories WHERE episode_id = ?", (ep_id,)).fetchall()
-        todo = sum(needs_analysis(cfg, r) for r in rows)
-        p.say(f"Gemini analiza {name}: {len(rows)} piezas, {todo} a analizar")
-        step = max(1, todo // 4)
-
-        def on_progress(done, total):
-            if done == total or done % step == 0:
-                p.say(f"  {ep['program']}: {done}/{total} piezas analizadas")
-
-        if _step(conn, ep, "analyze", lambda: analyze_episode(cfg, conn, llm, ep, on_progress=on_progress)):
-            ep = _row(conn, ep_id)
-            if ep["status"] == "analyzed":
-                p.ok(f"Análisis de {name} terminado")
-            else:
-                p.warn(f"{name}: {ep['error']} (se reintentarán en la próxima ejecución)")
-        else:
-            p.fail(f"Análisis de {name}{_hint(_row(conn, ep_id)['error'])}")
+        if ep["status"] == "segmented":
+            rows = conn.execute("SELECT * FROM stories WHERE episode_id = ?", (ep_id,)).fetchall()
+            p.ok(f"Segmentado {name}: {len(rows)} piezas, {sum(needs_analysis(cfg, r) for r in rows)} políticas a analizar")
     finally:
         conn.close()
 
@@ -199,7 +196,7 @@ def run_day(cfg: Config, conn: sqlite3.Connection, day: date, editions: set[str]
             p.warn(f"{exc}. Se descargará y transcribirá, pero no se analizará.")
 
     # 1. Descubrimiento
-    p.phase("1/5 Buscando ediciones")
+    p.phase("1/6 Buscando ediciones")
 
     def on_source(src, n, err):
         if err:
@@ -217,8 +214,21 @@ def run_day(cfg: Config, conn: sqlite3.Connection, day: date, editions: set[str]
         n = reset_analysis(conn, ids)
         p.say(f"--rehacer: borrado el análisis de {n} ediciones (se conservan audio y transcripción)")
 
+    # 1b. Contexto político de la fecha (Gemini). Si falta, se genera con la primera segmentación, cuando ya hay
+    # titulares transcritos por si la búsqueda de Google no está disponible.
+    if llm and cfg.llm.auto_political_context:
+        from . import context
+        if redo:
+            conn.execute("DELETE FROM political_contexts WHERE air_date = ?", (day.isoformat(),))
+            conn.commit()
+        row = context.info(conn, day.isoformat())
+        if row is not None:
+            p.ok(f"Contexto político: ya estaba ({context.METHOD_LABEL.get(row['method'], row['method'])})")
+        else:
+            p.say("Contexto político: Gemini lo preparará antes de segmentar la primera edición")
+
     # 2-3. Descarga + transcripción (GPU) con el análisis (Gemini) solapado
-    p.phase(f"2/5 Descarga, transcripción{' y análisis' if llm else ''} de {len(ids)} ediciones")
+    p.phase(f"2/6 Descarga, transcripción{' y segmentación' if llm else ''} de {len(ids)} ediciones")
     for ep_id in ids:
         ep = _row(conn, ep_id)
         if ep["status"] == "analyzed":
@@ -255,35 +265,87 @@ def run_day(cfg: Config, conn: sqlite3.Connection, day: date, editions: set[str]
         if pool:
             pool.shutdown(wait=True)
 
-    # 4. Cruce e informe
-    p.phase("3/5 Cruce entre cadenas")
-    analyzed = conn.execute(
-        "SELECT count(DISTINCT program) FROM episodes WHERE air_date = ? AND status = 'analyzed'", (day.isoformat(),)
+    # 4. Cruce: antes del análisis, para analizar juntas las versiones de la misma noticia
+    p.phase("3/6 Cruce entre cadenas")
+    day_s = day.isoformat()
+    segmented = conn.execute(
+        "SELECT count(DISTINCT program) FROM episodes WHERE air_date = ? AND status IN ('segmented', 'analyzed')", (day_s,)
     ).fetchone()[0]
     if not llm:
         p.warn("Sin Gemini: no se cruza.")
-    elif analyzed < 2:
-        p.warn(f"Solo hay {analyzed} programa(s) analizado(s) ese día: no hay nada que cruzar.")
+    elif segmented < 2:
+        p.warn(f"Solo hay {segmented} programa(s) segmentado(s) ese día: no hay nada que cruzar.")
     else:
         from .analyze import match_events
         t0, started, ok = time.monotonic(), datetime.now(MADRID).isoformat(timespec="seconds"), False
         try:
-            n = match_events(cfg, conn, llm, day.isoformat())
+            n = match_events(cfg, conn, llm, day_s)
             ok = True
-            p.ok(f"{n} noticias comunes entre {analyzed} programas")
+            p.ok(f"{n} noticias comunes entre {segmented} programas")
         except Exception as exc:
-            p.fail(f"Cruce: {exc}")
-        db.log_timing(conn, "match", time.monotonic() - t0, ok, air_date=day.isoformat(), started_at=started)
+            p.fail(f"Cruce: {exc} (se analiza cada edición por separado)")
+        db.log_timing(conn, "match", time.monotonic() - t0, ok, air_date=day_s, started_at=started)
 
-    p.phase("4/5 Observaciones por franja")
+    # 5. Análisis por lotes
+    p.phase("4/6 Análisis")
+    if llm:
+        _analyze_all(cfg, conn, llm, ids, p)
+    else:
+        p.warn("Sin Gemini: no se analiza.")
+
+    p.phase("5/6 Observaciones por franja")
     write_notes_for(cfg, conn, llm, day.isoformat(), editions, p)
 
-    p.phase("5/5 Informe")
+    p.phase("6/6 Informe")
     write_reports(cfg, conn, [day.isoformat()])
     if llm and (usage := llm.quota_summary()):
         p.say(f"Peticiones a Gemini: {usage}")
 
     return _summary(conn, ids, run_started, p, done_status="analyzed" if llm else "transcribed")
+
+
+def _analyze_all(cfg: Config, conn, llm, ids: list[int], p: Progress) -> None:
+    """Analiza por lotes las piezas pendientes de las ediciones segmentadas y registra el tiempo de cada una."""
+    from .analyze import analyze_stories, pending_stories, plan_units
+    from .analyze import _finish_episodes
+
+    eps = [i for i in ids if _row(conn, i)["status"] == "segmented"]
+    todo = pending_stories(cfg, conn, eps)
+    if not eps:
+        p.say("No hay ediciones pendientes de análisis.")
+        return
+    units = plan_units(cfg, conn, todo)
+    p.say(f"Gemini analiza {len(todo)} piezas de {len(eps)} ediciones en {len(units)} peticiones"
+          f" ({sum(u.event_label is not None for u in units)} con la misma noticia de varias cadenas)")
+    step = max(1, len(todo) // 5)
+    last = [0]
+
+    def on_progress(done, total):
+        if done == total or done - last[0] >= step:
+            last[0] = done
+            p.say(f"  {done}/{total} piezas analizadas")
+
+    t0, started = time.monotonic(), datetime.now(MADRID).isoformat(timespec="seconds")
+    try:
+        done, failed = analyze_stories(cfg, conn, llm, todo, on_progress)
+    except Exception as exc:
+        p.fail(f"Análisis: {exc}")
+        for i in eps:
+            db.set_status(conn, i, "segmented", error=f"análisis: {str(exc)[:200]}")
+        return
+    _finish_episodes(conn, eps, todo, failed)
+    elapsed = time.monotonic() - t0
+    # El tiempo se reparte entre las ediciones según sus piezas, para el resumen por programa.
+    for i in eps:
+        share = sum(1 for r in todo if r["episode_id"] == i) / max(1, len(todo))
+        db.log_timing(conn, "analyze", elapsed * share, not any(r["id"] in failed for r in todo if r["episode_id"] == i),
+                      episode_id=i, air_date=_row(conn, i)["air_date"], started_at=started)
+    for i in eps:
+        ep = _row(conn, i)
+        if ep["status"] == "analyzed":
+            p.ok(f"Análisis de {_name(ep)} terminado")
+        else:
+            p.warn(f"{_name(ep)}: {ep['error']} (se reintentarán en la próxima ejecución)")
 
 
 def write_notes_for(cfg: Config, conn, llm, day: str, editions: set[str] | None, p: Progress) -> None:

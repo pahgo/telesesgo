@@ -188,9 +188,11 @@ class Llm:
         self.client = client
         self._slots = PrioritySlots(max(1, cfg.max_concurrency))
         self._no_cache: set[str] = set()
+        # (modelo, esquema) que el modelo no puede servir (400 «too many states»: p. ej. Gemma con el esquema por lotes)
+        self._schema_unsupported: set[tuple[str, str]] = set()
         self.router = router or QuotaRouter(
             {m: Limits(**lim.model_dump()) for m, lim in cfg.limits.items()},
-            safety=cfg.quota_safety, sleep=lambda s: time.sleep(s))
+            safety=cfg.quota_safety, default_rpm=cfg.default_rpm, sleep=lambda s: time.sleep(s))
 
     @property
     def models(self) -> list[str]:
@@ -214,7 +216,7 @@ class Llm:
                             unavailable=self._no_cache, enabled=self.cfg.context_cache)
 
     def _config(self, model: str, system: str, output: type[BaseModel], max_tokens: int,
-                cached_content: str | None = None, effort: str | None = None):
+                cached_content: str | None = None, effort: str | None = None, search: bool = False):
         from google.genai import types
 
         effort = effort or self.cfg.effort
@@ -231,15 +233,21 @@ class Llm:
             response_json_schema=gemini_schema(output),
             max_output_tokens=max_tokens,
             thinking_config=thinking,
+            # Búsqueda de Google (grounding): solo para el contexto político de cada fecha.
+            tools=[types.Tool(google_search=types.GoogleSearch())] if search else None,
         )
         return config
 
     def _call(self, *, system: str, contents: list[str], output: type[BaseModel], max_tokens: int,
-              cached_context: ContextCache | None = None, stage: str = "other"):
+              cached_context: ContextCache | None = None, stage: str = "other", search: bool = False,
+              models: list[str] | None = None, fail_fast: bool = False):
         """generate_content con el modelo que elija el router (cuota) y reintentos ante red y saturación."""
         from google.genai import errors
 
-        models = self.models_for(stage)
+        models = models or self.models_for(stage)
+        if self._schema_unsupported:
+            usable = [m for m in models if (m, output.__name__) not in self._schema_unsupported]
+            models = usable or models
         priority = STAGE_PRIORITY.get(stage, 1)
         effort = self.effort_for(stage)
         tokens = estimate_tokens(system, *contents, *(cached_context.contents if cached_context else []))
@@ -263,7 +271,7 @@ class Llm:
                     response = self.client.models.generate_content(
                         model=model,
                         contents=request_contents,
-                        config=self._config(model, system, output, max_tokens, cache_name, effort),
+                        config=self._config(model, system, output, max_tokens, cache_name, effort, search),
                     )
                 self.router.success(model)
                 um = getattr(response, "usage_metadata", None)
@@ -273,6 +281,18 @@ class Llm:
             except errors.APIError as exc:
                 code = getattr(exc, "code", None)
                 detail = (getattr(exc, "message", None) or str(exc)).splitlines()[0][:160]
+                if fail_fast and code in (400, 403, 429):
+                    # Petición opcional (p. ej. con búsqueda de Google, que puede no tener cuota en el nivel gratuito):
+                    # se abandona sin esperar y sin apartar el modelo para las demás peticiones.
+                    raise LlmError(f"Gemini {code} con {model}: {detail}") from exc
+                if code == 400 and "too many states" in detail.lower():
+                    # El esquema es demasiado complejo para este modelo: se prueba el siguiente sin gastar reintentos.
+                    self._schema_unsupported.add((model, output.__name__))
+                    log.warning("%s no admite el esquema %s; se usan los demás modelos", model, output.__name__)
+                    models = [m for m in models if (m, output.__name__) not in self._schema_unsupported]
+                    if not models:
+                        raise LlmError(f"Ningún modelo admite el esquema {output.__name__}: {detail}") from exc
+                    continue
                 if code == 404:
                     self.router.disable(model, "no disponible con esta clave (404)")
                     continue
@@ -314,8 +334,13 @@ class Llm:
         max_tokens: int = 64000,
         cached_context: ContextCache | None = None,
         stage: str = "other",
+        search: bool = False,
+        models: list[str] | None = None,
+        fail_fast: bool = False,
     ) -> tuple[T, object]:
-        """Devuelve (objeto validado, metadatos con model/usage/stop_reason) o lanza LlmError."""
+        """Devuelve (objeto validado, metadatos con model/usage/stop_reason/sources) o lanza LlmError.
+
+        search=True activa la búsqueda de Google; `sources` trae entonces las páginas consultadas (título, url)."""
         used, resp, cache_write_tokens = self._call(
             system=system,
             contents=_text_of(content),
@@ -323,6 +348,9 @@ class Llm:
             max_tokens=max_tokens,
             cached_context=cached_context,
             stage=stage,
+            search=search,
+            models=models,
+            fail_fast=fail_fast,
         )
 
         feedback = getattr(resp, "prompt_feedback", None)
@@ -349,7 +377,20 @@ class Llm:
             cache_creation_input_tokens=cache_write_tokens,
         )
         model = getattr(resp, "model_version", None) or used
-        return parsed, SimpleNamespace(model=model, usage=usage, stop_reason=finish)
+        return parsed, SimpleNamespace(model=model, usage=usage, stop_reason=finish, sources=_grounding_sources(cand))
+
+
+def _grounding_sources(cand) -> list[dict]:
+    """Páginas que consultó la búsqueda de Google (grounding_metadata.grounding_chunks), sin repetir."""
+    meta = getattr(cand, "grounding_metadata", None)
+    out, seen = [], set()
+    for chunk in getattr(meta, "grounding_chunks", None) or []:
+        web = getattr(chunk, "web", None)
+        uri = getattr(web, "uri", None)
+        if uri and uri not in seen:
+            seen.add(uri)
+            out.append({"title": getattr(web, "title", None) or getattr(web, "domain", None) or uri, "url": uri})
+    return out
 
 
 def check(cfg: LlmConfig) -> None:

@@ -1,11 +1,14 @@
 """Reparto de peticiones entre modelos según su cuota, para no llegar a los 429.
 
 Cada modelo lleva su cuenta local:
-  * RPM y TPM en una ventana deslizante de 60 s;
+  * RPM y TPM en una ventana deslizante de 60 s, sembrada al arrancar con las peticiones del último minuto
+    (otra ejecución reciente) y con un RPM por defecto (`default_rpm`) para los modelos sin límite conocido,
+    para no tener que chocar con un 429 para saberlo;
   * RPD desde la medianoche del Pacífico (cuando Google reinicia las cuotas diarias), sembrado al arrancar
     con lo ya consumido hoy según `llm_usage`;
   * enfriamiento hasta la hora que diga el 429 (`RetryInfo.retryDelay`), o hasta el reinicio diario si la
-    cuota agotada es la diaria; los límites que trae el 429 (`quotaValue`) se aprenden;
+    cuota agotada es la diaria; los límites que trae el 429 (`quotaValue`, según su `quotaId`: por minuto, de tokens o diaria) se aprenden y se guardan en la tabla
+    `model_limits` para las próximas ejecuciones;
   * cortocircuito ante 5xx/timeouts: se aparta el modelo unos minutos y después se vuelve a él.
 
 `acquire(models)` devuelve el primer modelo de la lista (en orden de preferencia) con margen; si ninguno lo
@@ -19,6 +22,7 @@ import heapq
 import itertools
 import logging
 import re
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -35,7 +39,7 @@ BREAKER_BASE_S = 60.0            # 5xx repetidos: 1, 2, 4... min
 BREAKER_MAX_S = 600.0
 
 # Prioridad de cada etapa en la cola de peticiones (menor = antes).
-STAGE_PRIORITY = {"segment": 0, "analyze": 1, "match": 2, "notes": 2}
+STAGE_PRIORITY = {"context": 0, "segment": 0, "analyze": 1, "match": 2, "notes": 2}
 
 
 class QuotaExhausted(RuntimeError):
@@ -89,6 +93,7 @@ class RateLimitInfo:
     retry_after: float | None
     limit: int | None
     cache_storage: bool        # cuota de almacenamiento de caché explícita (0 en el nivel gratuito)
+    metric: str | None = None  # rpm | tpm | rpd: qué cuota es `limit`, según el quotaId del 429
 
 
 def _details(exc) -> list[dict]:
@@ -124,8 +129,18 @@ def parse_rate_limit(exc) -> RateLimitInfo:
         limit = int(m.group(1)) if m else None
     ids = " ".join(quota_ids).lower()
     daily = "perday" in ids or "per day" in low or "daily quota" in low
-    return RateLimitInfo(daily=daily, retry_after=retry, limit=limit,
-                         cache_storage="cachedcontentstorage" in (ids + low))
+    storage = "cachedcontentstorage" in (ids + low)
+    if storage:
+        metric = None
+    elif daily:
+        metric = "rpd"
+    elif "token" in ids:
+        metric = "tpm"
+    elif "requests" in ids or "perminute" in ids:
+        metric = "rpm"
+    else:
+        metric = None  # sin quotaId no se sabe a qué cuota se refiere el límite: no se aprende
+    return RateLimitInfo(daily=daily, retry_after=retry, limit=limit, cache_storage=storage, metric=metric)
 
 
 # --- Cola de peticiones con prioridad ------------------------------------------
@@ -170,10 +185,12 @@ class PrioritySlots:
 # --- Router ---------------------------------------------------------------------
 
 class QuotaRouter:
-    def __init__(self, limits: dict[str, Limits] | None = None, *, safety: float = 0.9,
+    def __init__(self, limits: dict[str, Limits] | None = None, *, safety: float = 0.9, default_rpm: int | None = None,
                  clock=time.monotonic, sleep=time.sleep, now=lambda: datetime.now(timezone.utc)):
         self._limits = dict(limits or {})
         self.safety = safety
+        self.default_rpm = default_rpm
+        self._db_path: str | None = None
         self._clock, self._sleep, self._now = clock, sleep, now
         self._lock = threading.Lock()
         self._state: dict[str, _ModelState] = {}
@@ -183,25 +200,63 @@ class QuotaRouter:
     def _st(self, model: str) -> _ModelState:
         st = self._state.get(model)
         if st is None:
-            st = self._state[model] = _ModelState(limits=self._limits.get(model, Limits()))
+            base = self._limits.get(model, Limits())
+            st = self._state[model] = _ModelState(limits=Limits(base.rpm, base.tpm, base.rpd))
         today = pacific_day(self._now())
         if st.day != today:  # nuevo día del Pacífico: cuota diaria nueva
             st.day, st.day_count, st.exhausted_day = today, 0, None
         return st
 
     def seed_from_db(self, conn) -> None:
-        """Cuenta lo ya consumido hoy (día del Pacífico) por cada modelo en `llm_usage`."""
-        since = pacific_midnight_utc(self._now()).strftime("%Y-%m-%d %H:%M:%S")
+        """Lo ya consumido hoy (día del Pacífico) y en el último minuto por cada modelo, según `llm_usage`, y los
+        límites aprendidos de los 429 de ejecuciones anteriores (`model_limits`)."""
+        now = self._now()
+        since = pacific_midnight_utc(now).strftime("%Y-%m-%d %H:%M:%S")
+        minute_ago = (now - timedelta(seconds=WINDOW_S)).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         try:
             rows = conn.execute("SELECT model, count(*) FROM llm_usage WHERE created_at >= ? GROUP BY model",
                                 (since,)).fetchall()
+            recent = conn.execute("SELECT model, created_at, coalesce(input_tokens, 0) FROM llm_usage"
+                                  " WHERE created_at >= ? ORDER BY created_at", (minute_ago,)).fetchall()
+            learned = conn.execute("SELECT model, rpm, tpm, rpd FROM model_limits").fetchall()
+            path = next((r[2] for r in conn.execute("PRAGMA database_list") if r[1] == "main"), None)
         except Exception as exc:  # BD antigua o sin tabla: se empieza de cero
             log.debug("No se pudo sembrar la cuota: %s", exc)
             return
+        self._db_path = path or None
+        t = self._clock()
         with self._lock:
+            for model, rpm, tpm, rpd in learned:
+                st, conf = self._st(model), self._limits.get(model, Limits())
+                # Lo configurado manda; lo aprendido rellena lo que falte.
+                st.limits = Limits(conf.rpm or rpm, conf.tpm or tpm, conf.rpd or rpd)
             for model, n in rows:
                 for name in {model, _base_name(model)}:
                     self._st(name).day_count = max(self._st(name).day_count, n)
+            for model, created, tokens in recent:
+                try:
+                    at = datetime.strptime(created, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                except (TypeError, ValueError):
+                    continue
+                age = max(0.0, (now - at).total_seconds())
+                st = self._st(_base_name(model))
+                st.recent.append((t - age, int(tokens)))
+
+    def _persist(self, model: str, limits: Limits) -> None:
+        """Guarda un límite aprendido de un 429 (con su propia conexión: se llama desde hilos de petición)."""
+        if not self._db_path:
+            return
+        try:
+            with sqlite3.connect(self._db_path, timeout=30) as c:
+                c.execute("INSERT INTO model_limits (model, rpm, tpm, rpd, updated_at) VALUES (?, ?, ?, ?, datetime('now'))"
+                          " ON CONFLICT(model) DO UPDATE SET rpm = coalesce(excluded.rpm, rpm),"
+                          " tpm = coalesce(excluded.tpm, tpm), rpd = coalesce(excluded.rpd, rpd), updated_at = excluded.updated_at",
+                          (model, limits.rpm, limits.tpm, limits.rpd))
+        except sqlite3.Error as exc:
+            log.debug("No se pudo guardar el límite aprendido de %s: %s", model, exc)
+
+    def rpm_of(self, st: _ModelState) -> int | None:
+        return st.limits.rpm or self.default_rpm
 
     # -- elección
     def _cap(self, value: int | None) -> float | None:
@@ -217,7 +272,7 @@ class QuotaRouter:
         while st.recent and t - st.recent[0][0] >= WINDOW_S:
             st.recent.popleft()
         wait = max(0.0, st.cool_until - t)
-        rpm = self._cap(st.limits.rpm)
+        rpm = self._cap(self.rpm_of(st))
         if rpm is not None and len(st.recent) >= rpm:
             wait = max(wait, st.recent[0][0] + WINDOW_S - t)
         tpm = self._cap(st.limits.tpm)
@@ -281,21 +336,28 @@ class QuotaRouter:
             st.failures = 0
 
     def rate_limited(self, model: str, info: RateLimitInfo) -> None:
+        learned = None
         with self._lock:
             st = self._st(model)
             st.rate_limited += 1
+            if info.limit is not None and info.metric in ("rpm", "tpm", "rpd") and info.limit > 0:
+                # El límite real que dice Google sustituye al configurado si es menor (o si no lo había).
+                current = getattr(st.limits, info.metric)
+                if current is None or info.limit < current:
+                    setattr(st.limits, info.metric, info.limit)
+                    learned = Limits(**{info.metric: info.limit})
             if info.daily:
                 st.exhausted_day = st.day
-                if info.limit is not None:
-                    st.limits.rpd = info.limit
                 log.warning("Cuota diaria de %s agotada (límite %s); vuelve en %.1f h", model,
                             info.limit or "?", (info.retry_after or seconds_to_reset(self._now())) / 3600)
             else:
                 cool = info.retry_after if info.retry_after is not None else DEFAULT_COOLDOWN_S
                 st.cool_until = max(st.cool_until, self._clock() + cool)
-                if info.limit is not None and st.limits.rpm is None:
-                    st.limits.rpm = info.limit
-                log.info("%s limitado por minuto; enfriamiento de %.0f s", model, cool)
+                log.info("%s limitado por minuto (%s); enfriamiento de %.0f s", model,
+                         {"rpm": "peticiones", "tpm": "tokens"}.get(info.metric or "", "?"), cool)
+        if learned:
+            log.info("%s: límite aprendido del 429 → %s", model, learned)
+            self._persist(model, learned)
 
     def disable(self, model: str, reason: str) -> None:
         """El modelo no sirve en esta ejecución (p. ej. 404): no se vuelve a elegir."""
@@ -317,6 +379,20 @@ class QuotaRouter:
         with self._lock:
             st = self._st(model)
             return self._wait_for(st, 0, self._clock()) is None
+
+    def status(self, models: list[str]) -> list[dict]:
+        """Estado de cada modelo ahora mismo (para `telesesgo cuota`)."""
+        with self._lock:
+            t = self._clock()
+            out = []
+            for m in models:
+                st = self._st(m)
+                wait = self._wait_for(st, 0, t)
+                out.append({"model": m, "rpm": self.rpm_of(st), "rpm_source": "conf/aprendido" if st.limits.rpm else
+                            ("por defecto" if self.default_rpm else "–"), "last_minute": len(st.recent),
+                            "tpm": st.limits.tpm, "rpd": st.limits.rpd, "today": st.day_count,
+                            "state": "agotado hoy" if wait is None else ("libre" if wait <= 0 else f"espera {wait:.0f} s")})
+            return out
 
     def summary(self) -> str:
         with self._lock:

@@ -160,6 +160,26 @@ CREATE TABLE IF NOT EXISTS step_timings (
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Contexto político de cada fecha de emisión, generado por Gemini con la búsqueda de Google (context.py).
+CREATE TABLE IF NOT EXISTS political_contexts (
+    air_date      TEXT PRIMARY KEY,
+    text          TEXT NOT NULL,          -- lo que se inyecta en los prompts
+    data_json     TEXT,                   -- PoliticalContext completo
+    method        TEXT NOT NULL,          -- busqueda | sin_busqueda | manual
+    model         TEXT,
+    sources_json  TEXT,                   -- [{title, url}] páginas consultadas por la búsqueda
+    created_at    TEXT NOT NULL
+);
+
+-- Cuotas de cada modelo aprendidas de los 429 de Google (quotaValue), para no volver a chocar con ellas.
+CREATE TABLE IF NOT EXISTS model_limits (
+    model       TEXT PRIMARY KEY,
+    rpm         INTEGER,
+    tpm         INTEGER,
+    rpd         INTEGER,
+    updated_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS llm_usage (
     id                 INTEGER PRIMARY KEY,
     episode_id         INTEGER,
@@ -221,6 +241,13 @@ MIGRATIONS = [
     ("evidence", "speaker", "TEXT"),
     ("evidence", "voice", "TEXT"),
     ("evidence", "voice_source", "TEXT"),
+    # Lenguaje cargado y opinión: tipo de recurso, connotación, a quién se aplica y alternativa neutra
+    ("evidence", "kind", "TEXT"),
+    ("evidence", "connotation", "TEXT"),
+    ("evidence", "target", "TEXT"),
+    ("evidence", "alternative", "TEXT"),
+    # Correcciones de las reglas de evidencia (analyze._rule_scores), en JSON
+    ("stories", "rule_notes", "TEXT"),
 ]
 
 
