@@ -56,6 +56,11 @@ def segment_episode(cfg: Config, conn: sqlite3.Connection, llm: Llm, ep: sqlite3
     if legend and seg.speakers:  # quién es cada voz, y aprender las voces con nombre para próximos episodios
         voices.apply_llm_ids(conn, ep["id"], seg.speakers)
         voices.learn(cfg, conn, ep["id"], ep["channel"])
+    try:  # la copia legible de la transcripción, con los nombres que acaba de poner Gemini
+        from .transcribe import export_json
+        export_json(cfg, conn, ep["id"])
+    except Exception:
+        log.exception("No se pudo actualizar el JSON de la transcripción %s", ep["id"])
 
     stories = normalize_stories(seg.stories, len(lines))
     conn.execute("DELETE FROM stories WHERE episode_id = ?", (ep["id"],))

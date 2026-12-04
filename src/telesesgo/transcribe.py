@@ -7,7 +7,7 @@ import logging
 import os
 import sqlite3
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 import numpy as np
 from pathlib import Path
@@ -242,8 +242,50 @@ def diarize_episode(cfg: Config, conn: sqlite3.Connection, ep: sqlite3.Row, line
     conn.execute("UPDATE transcripts SET diarized = 1 WHERE episode_id = ?", (ep["id"],))
     store_episode_speakers(conn, ep["id"], speakers)
     known = match_library(cfg, conn, ep["id"])
+    export_json(cfg, conn, ep["id"])
     log.info("Diarizado %s: %d hablantes, %d reconocidos por la voz", ep["id"], len(speakers), known)
     return len(speakers)
+
+
+def transcript_json_path(cfg: Config, ep) -> Path:
+    return cfg.transcript_dir / ep["source_key"] / f"{ep['air_date']}_{ep['external_id']}.json"
+
+
+def export_json(cfg: Config, conn: sqlite3.Connection, episode_id: int) -> Path | None:
+    """Reescribe la copia legible de la transcripción (data/transcripts/…json) desde la BD, con quién habla en cada
+    línea: etiqueta de la diarización (H03), rol y nombre si se conocen. Se llama al transcribir, al diarizar y al
+    segmentar (cuando Gemini pone nombre a las voces). Las líneas sin hablante no llevan esas claves."""
+    from .voices import short_label, speaker_map
+
+    row = conn.execute("SELECT t.model, t.language, t.diarized, e.source_key, e.air_date, e.external_id FROM transcripts t"
+                       " JOIN episodes e ON e.id = t.episode_id WHERE t.episode_id = ?", (episode_id,)).fetchone()
+    if row is None:
+        return None
+    spk = speaker_map(conn, episode_id)
+    out_lines = []
+    for ln in load_lines(conn, episode_id):
+        item = {"idx": ln.idx, "start": ln.start, "end": ln.end}
+        if ln.speaker:
+            item["speaker"] = short_label(ln.speaker)
+            info = spk.get(ln.speaker)
+            if info is not None and info["role"] and info["role"] != "desconocido":
+                item["role"] = info["role"]
+            if info is not None and info["name"]:
+                item["name"] = info["name"]
+        item["text"] = ln.text
+        out_lines.append(item)
+    speakers = [{"speaker": short_label(r["label"]), "role": r["role"], "name": r["name"],
+                 "seconds": round(r["seconds"] or 0), "identified_by": r["id_source"]}
+                for r in sorted(spk.values(), key=lambda r: -(r["seconds"] or 0))]
+    # La ruta se calcula (no se usa transcripts.json_path): la BD puede venir de otra máquina con otras rutas absolutas.
+    path = transcript_json_path(cfg, row)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {"episode_id": episode_id, "model": row["model"], "language": row["language"], "diarized": bool(row["diarized"])}
+    if speakers:
+        data["speakers"] = speakers
+    data["lines"] = out_lines
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    return path
 
 
 def needs_diarization(cfg: Config, conn: sqlite3.Connection, episode_id: int) -> bool:
@@ -259,12 +301,7 @@ def transcribe_episode(cfg: Config, conn: sqlite3.Connection, ep: sqlite3.Row, o
     lines, lang = transcribe_audio(audio, cfg.stt, on_progress)
     diarized = False  # la diarización es un paso aparte (diarize_episode)
 
-    out = cfg.transcript_dir / ep["source_key"] / f"{ep['air_date']}_{ep['external_id']}.json"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"episode_id": ep["id"], "model": cfg.stt.model, "language": lang,
-                               "diarized": diarized, "lines": [asdict(l) for l in lines]},
-                              ensure_ascii=False, indent=1), encoding="utf-8")
-
+    out = transcript_json_path(cfg, ep)
     conn.execute("DELETE FROM transcript_lines WHERE episode_id = ?", (ep["id"],))
     conn.executemany(
         "INSERT INTO transcript_lines (episode_id, idx, start_s, end_s, speaker, text) VALUES (?, ?, ?, ?, ?, ?)",
@@ -274,6 +311,8 @@ def transcribe_episode(cfg: Config, conn: sqlite3.Connection, ep: sqlite3.Row, o
         "INSERT OR REPLACE INTO transcripts (episode_id, model, language, diarized, json_path) VALUES (?, ?, ?, ?, ?)",
         (ep["id"], cfg.stt.model, lang, int(diarized), str(out)),
     )
+    conn.commit()
+    export_json(cfg, conn, ep["id"])
     db.set_status(conn, ep["id"], "transcribed")
     if cfg.delete_audio_after_transcribe and not cfg.stt.diarization.enabled:
         audio.unlink(missing_ok=True)

@@ -413,6 +413,15 @@ def cmd_llm_check(cfg, conn, args):
     return 0
 
 
+def cmd_exportar(cfg, conn, args):
+    """Reescribe los JSON de data/transcripts desde la BD, con el hablante de cada línea (no llama a ninguna IA)."""
+    from .transcribe import export_json
+    ids = args.id or [r[0] for r in conn.execute("SELECT episode_id FROM transcripts ORDER BY episode_id")]
+    n = sum(export_json(cfg, conn, i) is not None for i in ids)
+    print(f"{n} transcripciones exportadas")
+    return 0
+
+
 def cmd_cuota(cfg, conn, args):
     """Cuota de cada modelo hoy (día del Pacífico) y en el último minuto, sin llamar a Gemini."""
     from .quota import Limits, QuotaRouter, seconds_to_reset
@@ -527,6 +536,9 @@ def main(argv=None):
     s = sub.add_parser("lexico", help="detector de lenguaje cargado por léxico, sin IA (en pruebas)")
     s.add_argument("--date", nargs="*", help="YYYY-MM-DD (por defecto, todas las fechas)")
     s.set_defaults(fn=cmd_lexico)
+    s = sub.add_parser("exportar", help="reescribir los JSON de data/transcripts con el hablante de cada línea")
+    s.add_argument("--id", type=int, nargs="*")
+    s.set_defaults(fn=cmd_exportar)
     s = sub.add_parser("cuota", help="peticiones gastadas hoy y en el último minuto por modelo, y su límite")
     s.set_defaults(fn=cmd_cuota)
     s = sub.add_parser("status", help="estado de los episodios")

@@ -1407,3 +1407,28 @@ def test_model_that_cannot_serve_schema_is_skipped(monkeypatch):
     for _ in range(2):
         llm.structured(system="s", content=[{"type": "text", "text": "a"}], output=EventMatching)
     assert [c["model"] for c in models.calls] == ["gemma-4-31b-it", "gemini-3.1-flash-lite", "gemini-3.1-flash-lite"]
+
+
+def test_transcript_json_carries_speakers_after_segmentation(env, tmp_path):
+    import json
+
+    from telesesgo import voices
+    from telesesgo.schemas import SpeakerId
+    from telesesgo.transcribe import export_json
+    cfg, conn = env
+    conn.execute("INSERT INTO transcripts (episode_id, model, language, diarized, json_path) VALUES (1, 'm', 'es', 1,"
+                 " '/mnt/c/otra/maquina/t1.json')")  # ruta de otra máquina: no se usa
+    from telesesgo.transcribe import transcript_json_path
+    path = transcript_json_path(cfg, conn.execute("SELECT * FROM episodes WHERE id = 1").fetchone())
+    conn.executemany("UPDATE transcript_lines SET speaker = ? WHERE episode_id = 1 AND idx = ?",
+                     [("SPEAKER_00", 0), ("SPEAKER_00", 1), ("SPEAKER_01", 2), (None, 3), ("SPEAKER_00", 4)])
+    _speakers(conn, 1, [("SPEAKER_00", 30.0, None), ("SPEAKER_01", 8.0, None)])
+    voices.apply_llm_ids(conn, 1, [SpeakerId(label="H01", role="fuente", name="Ione Belarra", evidence_line=2)])
+    assert export_json(cfg, conn, 1) == path
+    data = json.loads(path.read_text(encoding="utf-8"))
+    lines = {l["idx"]: l for l in data["lines"]}
+    assert lines[2] == {"idx": 2, "start": 12.0, "end": 20.0, "speaker": "H01", "role": "fuente", "name": "Ione Belarra",
+                        "text": LINES[2].text}
+    assert lines[1]["speaker"] == "H00" and lines[1]["role"] == "presentador"
+    assert "speaker" not in lines[3] and "name" not in lines[3]          # sin hablante: sin claves vacías
+    assert data["diarized"] is True and data["speakers"][0]["speaker"] == "H00"
