@@ -64,7 +64,7 @@ download:
   transcode_bitrate: 24k
   # Para contenidos que requieran sesión: fichero cookies.txt exportado del navegador.
   # Atresplayer pide sesión para las ediciones de hace más de ~3 días.
-  cookies_file: null
+  cookies_file: cookies.txt
   workers: 4
   # Carpeta temporal de descarga (null = /tmp/telesesgo, disco de Linux). El audio final se mueve a data/audio.
   staging_dir: null

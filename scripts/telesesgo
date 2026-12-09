@@ -31,6 +31,12 @@ if awk '/^  diarization:/{f=1; next} f && /^    enabled:/{print $2; exit} f && /
   EXTRAS+=(--extra diarize)
 fi
 
+# Red de seguridad: si algún subproceso (ffmpeg) deja la terminal sin eco, restaurarla al salir.
+if [[ -t 0 ]]; then
+  STTY_SAVED="$(stty -g)"
+  trap 'stty "$STTY_SAVED" 2>/dev/null || true' EXIT
+fi
+
 cd "$ROOT"
 if [[ "${1:-}" == "run" ]]; then
   mkdir -p data

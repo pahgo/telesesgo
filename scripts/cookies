@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Convierte la cabecera `cookie:` copiada de DevTools en un cookies.txt (formato Netscape) para yt-dlp.
+
+Uso:
+    ./scripts/cookies                       # lee cookie-header.txt y escribe cookies.txt (en la raíz del proyecto)
+    ./scripts/cookies ENTRADA [SALIDA]
+
+Cómo obtener la cabecera: atresplayer.com con la sesión iniciada → F12 → Red → filtra `api.atresplayer.com` →
+cualquier petición → Encabezados de solicitud → `cookie` → clic derecho → Copiar valor → pegar en cookie-header.txt.
+Tras convertir, borra cookie-header.txt (lleva tu sesión).
+"""
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DOMAIN = ".atresplayer.com"
+SESSION_COOKIE = "A3PSID"
+DAYS = 30  # caducidad ficticia: la real la decide Atresplayer
+
+
+def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    src = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "cookie-header.txt"
+    dst = Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / "cookies.txt"
+    if not src.exists():
+        print(f"No existe {src}. Pega ahí el valor de la cabecera `cookie` (ver ./scripts/cookies --help).")
+        return 1
+
+    header = " ".join(src.read_text(encoding="utf-8").split())  # une líneas partidas al pegar
+    if header.lower().startswith("cookie:"):
+        header = header[len("cookie:"):].strip()
+
+    cookies = []
+    for part in header.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name:
+            cookies.append((name, value))
+    if not cookies:
+        print(f"{src} no contiene cookies con formato nombre=valor.")
+        return 1
+
+    expires = int(time.time()) + DAYS * 86400
+    lines = ["# Netscape HTTP Cookie File", "# Generado por scripts/cookies a partir de la cabecera de DevTools"]
+    lines += [f"{DOMAIN}\tTRUE\t/\tTRUE\t{expires}\t{n}\t{v}" for n, v in cookies]
+    dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    dst.chmod(0o600)
+
+    print(f"{len(cookies)} cookies escritas en {dst}")
+    if not any(n == SESSION_COOKIE for n, _ in cookies):
+        print(f"AVISO: falta {SESSION_COOKIE} (la cookie de sesión). ¿Has iniciado sesión en Atresplayer?")
+        return 2
+    print(f"Incluye {SESSION_COOKIE}. Ya puedes borrar {src.name}: contiene tu sesión.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

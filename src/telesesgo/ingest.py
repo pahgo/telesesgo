@@ -147,10 +147,12 @@ def download_episode(cfg: Config, conn: sqlite3.Connection, ep: sqlite3.Row) -> 
 
     if cfg.download.transcode_bitrate:
         staged = work / f"{stem}.opus"
-        cmd = [ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-i", str(raw),
+        cmd = [ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(raw),
                "-vn", "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", cfg.download.transcode_bitrate,
                "-application", "voip", str(staged)]
-        subprocess.run(cmd, check=True)
+        # -nostdin y stdin=DEVNULL: si ffmpeg ve la terminal, la pone en modo "sin eco" para leer teclas
+        # y, con varias descargas en paralelo, una puede restaurar el estado ya alterado por otra.
+        subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL)
         raw.unlink(missing_ok=True)
     else:
         staged = raw.with_name(raw.name.replace(".raw", ""))

@@ -9,3 +9,4 @@ data/reports/*
 __pycache__/
 *.pyc
 cookies.txt
+cookie-header.txt
